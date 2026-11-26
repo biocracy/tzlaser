@@ -488,7 +488,7 @@ impl eframe::App for TzlaserApp {
                     &mut self.pulse_config,
                     &mut self.props_window_state,
                     &mut self.controller,
-                    &self.status,
+                    &mut self.status,
                     &mut self.status_message,
                 );
             });

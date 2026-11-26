@@ -54,6 +54,15 @@ pub struct RibbonState {
     pub microtab_count: usize,
     pub microtab_width_mm: f64,
     pub microtab_layer_name: Option<String>,
+    pub pending_file_dialog: Option<(FileDialogKind, std::sync::mpsc::Receiver<Option<std::path::PathBuf>>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDialogKind {
+    OpenDxf,
+    ImportDxf,
+    OpenJob,
+    SaveJob,
 }
 
 impl Default for RibbonState {
@@ -82,7 +91,129 @@ impl Default for RibbonState {
             microtab_count: 4,
             microtab_width_mm: 1.5,
             microtab_layer_name: None,
+            pending_file_dialog: None,
         }
+    }
+}
+
+fn spawn_file_dialog(state: &mut RibbonState, kind: FileDialogKind, ctx: egui::Context) {
+    if state.pending_file_dialog.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.pending_file_dialog = Some((kind, rx));
+    std::thread::spawn(move || {
+        let picked = match kind {
+            FileDialogKind::OpenDxf | FileDialogKind::ImportDxf => rfd::FileDialog::new()
+                .add_filter("CAD Files", &["dxf", "DXF"])
+                .pick_file(),
+            FileDialogKind::OpenJob => rfd::FileDialog::new()
+                .add_filter("Tzlaser Job", &["tzjob", "json"])
+                .pick_file(),
+            FileDialogKind::SaveJob => rfd::FileDialog::new()
+                .add_filter("Tzlaser Job", &["tzjob", "json"])
+                .set_file_name("job.tzjob")
+                .save_file(),
+        };
+        let _ = tx.send(picked);
+        ctx.request_repaint();
+    });
+}
+
+fn poll_file_dialog(
+    state: &mut RibbonState,
+    doc: &mut Document,
+    selection: &mut Vec<(usize, usize)>,
+    history: &mut HistoryManager,
+    status_message: &mut String,
+) {
+    let result = match state.pending_file_dialog.as_ref() {
+        Some((kind, rx)) => match rx.try_recv() {
+            Ok(path_opt) => Some((*kind, path_opt)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*kind, None)),
+        },
+        None => return,
+    };
+    state.pending_file_dialog = None;
+
+    let Some((kind, Some(path))) = result else {
+        return;
+    };
+
+    match kind {
+        FileDialogKind::OpenDxf => match DxfImporter::load_file(&path) {
+            Ok(imported_doc) => {
+                history.record(doc, selection, "Open DXF");
+                *status_message = format!(
+                    "Loaded DXF: {} ({} profiles across {} layers)",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    imported_doc.entity_count(),
+                    imported_doc.layers.len()
+                );
+                *doc = imported_doc;
+                selection.clear();
+            }
+            Err(e) => {
+                *status_message = format!("DXF Load error: {}", e);
+            }
+        },
+        FileDialogKind::ImportDxf => match DxfImporter::load_file(&path) {
+            Ok(imported_doc) => {
+                history.record(doc, selection, "Import DXF");
+                let imported_count = imported_doc.entity_count();
+                let imported_layers = imported_doc
+                    .layers
+                    .iter()
+                    .filter(|l| !l.is_travel && !l.entities.is_empty())
+                    .count();
+                *selection = doc.merge_document(imported_doc);
+                *status_message = format!(
+                    "Imported DXF: {} ({} profiles across {} layers)",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    imported_count,
+                    imported_layers
+                );
+            }
+            Err(e) => {
+                *status_message = format!("DXF Import error: {}", e);
+            }
+        },
+        FileDialogKind::OpenJob => match std::fs::read_to_string(&path) {
+            Ok(json) => match serde_json::from_str::<Document>(&json) {
+                Ok(mut loaded_doc) => {
+                    loaded_doc.ensure_travel_layer();
+                    history.record(doc, selection, "Open Job");
+                    *status_message = format!(
+                        "Opened job: {} ({} profiles across {} layers)",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        loaded_doc.entity_count(),
+                        loaded_doc.layers.len()
+                    );
+                    *doc = loaded_doc;
+                    selection.clear();
+                }
+                Err(e) => {
+                    *status_message = format!("Job parse error: {}", e);
+                }
+            },
+            Err(e) => {
+                *status_message = format!("Job read error: {}", e);
+            }
+        },
+        FileDialogKind::SaveJob => match serde_json::to_string_pretty(&doc) {
+            Ok(json) => match std::fs::write(&path, json) {
+                Ok(()) => {
+                    *status_message = format!("Saved job to {}", path.display());
+                }
+                Err(e) => {
+                    *status_message = format!("Save error: {}", e);
+                }
+            },
+            Err(e) => {
+                *status_message = format!("Save error: {}", e);
+            }
+        },
     }
 }
 
@@ -97,9 +228,10 @@ pub fn render_ribbon(
     pulse_config: &mut PulseConfig,
     props_window_state: &mut crate::properties_window::PropertiesWindowState,
     controller: &mut Option<LaserController>,
-    _status: &MachineStatus,
+    status: &mut MachineStatus,
     status_message: &mut String,
 ) {
+    poll_file_dialog(state, doc, selection, history, status_message);
     // 1. Top Ribbon Tab Bar & Quick Access
     ui.horizontal(|ui| {
         // App Logo: Ţlaser (Romanian letter Ţ with cedilla)
@@ -187,9 +319,7 @@ pub fn render_ribbon(
                 .on_hover_text("IMMEDIATE EMERGENCY STOP - Halts all motion and turns laser OFF")
                 .clicked()
             {
-                if let Some(ref c) = controller {
-                    c.stop();
-                }
+                panel_state.stop_run(controller, status);
                 *status_message = "EMERGENCY STOP TRIGGERED. All motion halted.".to_string();
             }
 
@@ -250,7 +380,7 @@ pub fn render_ribbon(
         .stroke(Stroke::new(1.0_f32, ribbon_body_stroke))
         .show(ui, |ui| {
             match state.active_tab {
-                RibbonTab::File => render_file_tab(ui, doc, selection, history, status_message),
+                RibbonTab::File => render_file_tab(ui, state, doc, selection, history, status_message),
                 RibbonTab::Draw => render_draw_tab(ui, state, doc, selection, history, canvas_state, status_message),
                 RibbonTab::Profiles => render_profiles_tab(ui, state, doc, selection, history, canvas_state, pulse_config, status_message),
                 RibbonTab::View => render_view_tab(ui, doc, canvas_state),
@@ -584,6 +714,7 @@ fn ribbon_group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
 
 fn render_file_tab(
     ui: &mut Ui,
+    state: &mut RibbonState,
     doc: &mut Document,
     selection: &mut Vec<(usize, usize)>,
     history: &mut HistoryManager,
@@ -591,49 +722,46 @@ fn render_file_tab(
 ) {
     ui.horizontal(|ui| {
         ribbon_group(ui, "Project & Files", |ui| {
+            let dialog_busy = state.pending_file_dialog.is_some();
+
             let open_btn = Button::new(RichText::new("📂 Open DXF").size(12.0).strong())
                 .fill(Color32::from_rgb(35, 65, 95));
-            if ui.add(open_btn).on_hover_text("Open AutoCAD DXF file (2D lines, arcs, circles, polylines, splines)").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("CAD Files", &["dxf", "DXF"])
-                    .pick_file()
-                {
-                    match DxfImporter::load_file(&path) {
-                        Ok(imported_doc) => {
-                            history.record(doc, selection, "Open DXF");
-                            *status_message = format!(
-                                "Loaded DXF: {} ({} profiles across {} layers)",
-                                path.file_name().unwrap_or_default().to_string_lossy(),
-                                imported_doc.entity_count(),
-                                imported_doc.layers.len()
-                            );
-                            *doc = imported_doc;
-                            selection.clear();
-                        }
-                        Err(e) => {
-                            *status_message = format!("DXF Load error: {}", e);
-                        }
-                    }
-                }
+            if ui
+                .add_enabled(!dialog_busy, open_btn)
+                .on_hover_text("Open AutoCAD DXF file (2D lines, arcs, circles, polylines, splines)")
+                .clicked()
+            {
+                spawn_file_dialog(state, FileDialogKind::OpenDxf, ui.ctx().clone());
+            }
+
+            let import_btn = Button::new(RichText::new("➕ Import DXF").size(12.0).strong())
+                .fill(Color32::from_rgb(35, 80, 65));
+            if ui
+                .add_enabled(!dialog_busy, import_btn)
+                .on_hover_text("Import AutoCAD DXF file into the current cut area without clearing existing drawings")
+                .clicked()
+            {
+                spawn_file_dialog(state, FileDialogKind::ImportDxf, ui.ctx().clone());
+            }
+
+            let open_job_btn = Button::new(RichText::new("📁 Open Job").size(12.0))
+                .fill(Color32::from_rgb(40, 45, 55));
+            if ui
+                .add_enabled(!dialog_busy, open_job_btn)
+                .on_hover_text("Open saved job layout (*.tzjob, *.json)")
+                .clicked()
+            {
+                spawn_file_dialog(state, FileDialogKind::OpenJob, ui.ctx().clone());
             }
 
             let save_btn = Button::new(RichText::new("💾 Save Job").size(12.0))
                 .fill(Color32::from_rgb(40, 45, 55));
-            if ui.add(save_btn).on_hover_text("Save job layout (*.tzjob)").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Ţlaser Job", &["tzjob", "json"])
-                    .set_file_name("job.tzjob")
-                    .save_file()
-                {
-                    match serde_json::to_string_pretty(&doc) {
-                        Ok(json) => {
-                            if std::fs::write(&path, json).is_ok() {
-                                *status_message = format!("Saved job to {}", path.display());
-                            }
-                        }
-                        Err(e) => *status_message = format!("Save error: {}", e),
-                    }
-                }
+            if ui
+                .add_enabled(!dialog_busy, save_btn)
+                .on_hover_text("Save job layout (*.tzjob)")
+                .clicked()
+            {
+                spawn_file_dialog(state, FileDialogKind::SaveJob, ui.ctx().clone());
             }
 
             let clear_btn = Button::new(RichText::new("📄 New Job").size(12.0).color(Color32::from_rgb(255, 140, 140)))

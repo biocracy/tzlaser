@@ -840,6 +840,10 @@ impl PanelState {
             return;
         }
         let origin = origin_world_mm(pulses_cfg);
+        let seq = doc.compute_cut_sequence();
+        let travel_mm_s = doc.travel_speed_mm_s(20.0);
+        let ppm_xy = 0.5 * (pulses_cfg.pulses_per_mm_x.max(1.0) + pulses_cfg.pulses_per_mm_y.max(1.0));
+        let rapid_speed_pls_s = (travel_mm_s * ppm_xy).round().clamp(200.0, 500_000.0) as u32;
         let mut contours: Vec<tzlaser_protocol::LiveCutContour> = Vec::new();
         let mut i = 0;
         while i < self.trajectory.len() {
@@ -862,12 +866,18 @@ impl PanelState {
             if slice.is_empty() {
                 continue;
             }
-            let params = doc
-                .layers
-                .iter()
-                .find(|l| l.visible && !l.entities.is_empty())
+            let params = path_idx
+                .checked_sub(1)
+                .and_then(|idx| seq.get(idx))
+                .and_then(|info| doc.layers.get(info.layer_idx))
                 .map(|l| l.params.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    doc.layers
+                        .iter()
+                        .find(|l| l.visible && !l.entities.is_empty())
+                        .map(|l| l.params.clone())
+                        .unwrap_or_default()
+                });
             let start_px = pulses_cfg.mm_to_pulses_x(slice[0].start.x - origin.x);
             let start_py = pulses_cfg.mm_to_pulses_y(slice[0].start.y - origin.y);
             let (mut ticks, mut tick_pwms) = build_live_cut_fifo_ticks(
@@ -899,6 +909,7 @@ impl PanelState {
                 pierce_time_ms: params.pierce_time_ms,
                 gas_on: params.gas_type != "None",
                 gas_between_paths: params.gas_between_paths,
+                rapid_speed_pls_s,
             });
         }
         if contours.is_empty() {
@@ -940,12 +951,10 @@ impl PanelState {
             status.red_pointer_on = false;
         }
         if let Some(ref c) = controller {
-            if c.is_connected() {
-                if was_dry {
-                    c.set_red_pointer(false);
-                }
-                c.stop();
+            if was_dry && c.is_connected() {
+                c.set_red_pointer(false);
             }
+            c.stop();
         }
     }
 
@@ -2411,6 +2420,8 @@ pub fn render_right_panels(
                                     *status_message = msg;
                                     if panel_state.run_mode == RunMode::DryCut {
                                         panel_state.start_hw_dry_cut_fifo(controller, status, pulses_cfg);
+                                    } else if panel_state.run_mode == RunMode::Cutting {
+                                        panel_state.start_hw_live_cut(doc, controller, pulses_cfg);
                                     }
                                 }
                             }
@@ -2420,6 +2431,28 @@ pub fn render_right_panels(
                         }
                     }
                 });
+
+                ui.add_space(4.0);
+
+                // Row 3: (Stop)
+                let can_stop = panel_state.run_mode != RunMode::Idle || has_pause || is_connected;
+                let stop_job_btn = Button::new(RichText::new("⏹ Stop").size(12.5).color(Color32::WHITE).strong())
+                    .fill(if panel_state.run_mode != RunMode::Idle {
+                        Color32::from_rgb(185, 38, 38)
+                    } else {
+                        Color32::from_rgb(115, 36, 36)
+                    });
+                if ui
+                    .add_enabled_ui(can_stop, |ui| {
+                        ui.add_sized([ui.available_width(), 28.0], stop_job_btn)
+                    })
+                    .inner
+                    .on_hover_text("Stop active cutting/dry-cut job and halt all machine motion")
+                    .clicked()
+                {
+                    panel_state.stop_run(controller, status);
+                    *status_message = "Motion stopped.".to_string();
+                }
 
                 ui.add_space(4.0);
 
@@ -2913,7 +2946,33 @@ pub fn render_right_panels(
                         .stroke(row_stroke)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut layer.visible, "");
+                                if !layer.is_travel && !layer.is_obstacle {
+                                    let (skip_icon, skip_color, skip_tip) = if layer.skip_cutting {
+                                        (
+                                            "🚫",
+                                            Color32::from_rgb(245, 110, 95),
+                                            "Skipped from cutting — click to include this layer in cutting",
+                                        )
+                                    } else {
+                                        (
+                                            "✂",
+                                            Color32::from_rgb(130, 220, 155),
+                                            "Cutting enabled — click to skip this layer from cutting",
+                                        )
+                                    };
+                                    let skip_btn = Button::new(
+                                        RichText::new(skip_icon).size(12.5).color(skip_color),
+                                    )
+                                    .frame(false)
+                                    .min_size(egui::vec2(18.0, 18.0));
+                                    if ui.add(skip_btn).on_hover_text(skip_tip).clicked() {
+                                        layer.skip_cutting = !layer.skip_cutting;
+                                    }
+                                } else {
+                                    ui.add_space(22.0);
+                                }
+                                ui.checkbox(&mut layer.visible, "")
+                                    .on_hover_text("Toggle layer visibility on canvas");
                                 let swatch_color = Color32::from_rgb(layer.color.r, layer.color.g, layer.color.b);
                                 let summary = if layer.is_travel {
                                     format!(
@@ -2924,6 +2983,12 @@ pub fn render_right_panels(
                                 } else if layer.is_obstacle {
                                     format!(
                                         "#{}, {:.2} m · Obstacle (No-Cut)",
+                                        layer.total_path_count(),
+                                        layer.total_path_length_m(),
+                                    )
+                                } else if layer.skip_cutting {
+                                    format!(
+                                        "#{}, {:.2} m · SKIPPED",
                                         layer.total_path_count(),
                                         layer.total_path_length_m(),
                                     )

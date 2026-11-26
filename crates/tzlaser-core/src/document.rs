@@ -694,6 +694,8 @@ pub struct Layer {
     pub name: String,
     pub color: Color,
     pub visible: bool,
+    #[serde(default)]
+    pub skip_cutting: bool,
     pub params: CuttingParams,
     pub entities: Vec<Entity>,
     #[serde(default)]
@@ -710,6 +712,7 @@ impl Layer {
             name: name.into(),
             color,
             visible: true,
+            skip_cutting: false,
             params: CuttingParams::default(),
             entities: Vec::new(),
             is_custom: false,
@@ -723,6 +726,7 @@ impl Layer {
             name: "Travel".to_string(),
             color: Color { r: 130, g: 165, b: 205 },
             visible: true,
+            skip_cutting: false,
             params: CuttingParams {
                 speed_mm_s: 20.0,
                 power_percent: 0.0,
@@ -745,6 +749,7 @@ impl Layer {
             name: "Obstacle".to_string(),
             color: Color { r: 235, g: 95, b: 55 },
             visible: true,
+            skip_cutting: false,
             params: CuttingParams {
                 speed_mm_s: 0.0,
                 power_percent: 0.0,
@@ -1140,6 +1145,82 @@ impl Document {
         self.layers.iter().map(|l| l.entities.len()).sum()
     }
 
+    /// Merge another document's layers and entities into `self` without clearing existing drawings.
+    ///
+    /// Existing layers with matching names (or matching `is_obstacle`) receive the imported
+    /// entities; new layers are inserted before the `Travel` layer so existing layer indices
+    /// remain valid. Travel layers from `other` are skipped, and `self` ensures one exists.
+    /// Returns the `(layer_idx, entity_idx)` pairs of all newly added entities.
+    pub fn merge_document(&mut self, other: Document) -> Vec<(usize, usize)> {
+        let mut imported_selection = Vec::new();
+        let mut index_map: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+
+        for (src_l_idx, mut src_layer) in other.layers.into_iter().enumerate() {
+            if src_layer.is_travel || src_layer.entities.is_empty() {
+                continue;
+            }
+
+            let entities = std::mem::take(&mut src_layer.entities);
+            let target_l_idx = if src_layer.is_obstacle {
+                self.ensure_obstacle_layer()
+            } else if let Some(idx) = self
+                .layers
+                .iter()
+                .position(|l| !l.is_travel && !l.is_obstacle && l.name == src_layer.name)
+            {
+                idx
+            } else {
+                let insert_at = self
+                    .layers
+                    .iter()
+                    .position(|l| l.is_travel)
+                    .unwrap_or(self.layers.len());
+                self.layers.insert(insert_at, src_layer);
+                insert_at
+            };
+
+            let start_e_idx = self.layers[target_l_idx].entities.len();
+            for (src_e_idx, entity) in entities.into_iter().enumerate() {
+                let dst_e_idx = start_e_idx + src_e_idx;
+                self.layers[target_l_idx].entities.push(entity);
+                let dst_key = (target_l_idx, dst_e_idx);
+                index_map.insert((src_l_idx, src_e_idx), dst_key);
+                imported_selection.push(dst_key);
+            }
+        }
+
+        for (src_key, radius) in other.obstacle_exclusion_mm {
+            if let Some(&dst_key) = index_map.get(&src_key) {
+                self.obstacle_exclusion_mm.insert(dst_key, radius);
+            }
+        }
+        for src_key in other.locked_entities {
+            if let Some(&dst_key) = index_map.get(&src_key) {
+                self.locked_entities.insert(dst_key);
+            }
+        }
+        for (src_key, tab) in other.microtabs {
+            if let Some(&dst_key) = index_map.get(&src_key) {
+                self.microtabs.insert(dst_key, tab);
+            }
+        }
+        if !other.entity_groups.is_empty() {
+            let mut group_remap: HashMap<u64, u64> = HashMap::new();
+            for (src_key, src_gid) in other.entity_groups {
+                if let Some(&dst_key) = index_map.get(&src_key) {
+                    let dst_gid = *group_remap.entry(src_gid).or_insert_with(|| {
+                        self.next_group_id += 1;
+                        self.next_group_id
+                    });
+                    self.entity_groups.insert(dst_key, dst_gid);
+                }
+            }
+        }
+
+        self.ensure_travel_layer();
+        imported_selection
+    }
+
     /// Hit-test across all visible layers. Returns (layer_idx, entity_idx) of closest entity within tolerance.
     pub fn hit_test(&self, pt: Point, tolerance_mm: f64) -> Option<(usize, usize)> {
         let mut closest: Option<((usize, usize), f64)> = None;
@@ -1171,7 +1252,7 @@ impl Document {
         let mut closest: Option<((usize, usize, Option<usize>), f64)> = None;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            if !layer.visible || layer.is_travel || layer.is_obstacle {
+            if !layer.visible || layer.skip_cutting || layer.is_travel || layer.is_obstacle {
                 continue;
             }
             for (e_idx, entity) in layer.entities.iter().enumerate() {
@@ -1580,13 +1661,9 @@ impl Document {
             }
         }
 
-        let has_obstacle = selected_list
-            .iter()
-            .any(|&(l, _)| self.layers.get(l).map_or(false, |ly| ly.is_obstacle));
-        let has_non_obstacle = selected_list
-            .iter()
-            .any(|&(l, _)| self.layers.get(l).map_or(false, |ly| !ly.is_obstacle));
-        if has_obstacle && has_non_obstacle {
+        let distinct_layers: std::collections::HashSet<usize> =
+            selected_list.iter().map(|&(l, _)| l).collect();
+        if distinct_layers.len() > 1 {
             self.expand_selection_with_groups(selection);
             self.next_group_id += 1;
             let gid = self.next_group_id;
@@ -2118,7 +2195,7 @@ impl Document {
         let mut raw_paths = Vec::new();
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            if !layer.visible || layer.is_travel || layer.is_obstacle {
+            if !layer.visible || layer.skip_cutting || layer.is_travel || layer.is_obstacle {
                 continue;
             }
             let name_lower = layer.name.to_lowercase();
@@ -2270,8 +2347,32 @@ impl Document {
         result
     }
 
-    fn order_group_children_for_mode(children: Vec<CutPathInfo>, mode: SortMode) -> Vec<CutPathInfo> {
+    fn order_group_children_for_mode(mut children: Vec<CutPathInfo>, mode: SortMode) -> Vec<CutPathInfo> {
+        let mut current_pos = Point::ORIGIN;
         match mode {
+            SortMode::LeftToRight => {
+                children.sort_by(|a, b| {
+                    a.start_point
+                        .x
+                        .partial_cmp(&b.start_point.x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                children
+            }
+            SortMode::TopToBottom => {
+                children.sort_by(|a, b| {
+                    b.start_point
+                        .y
+                        .partial_cmp(&a.start_point.y)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                children
+            }
+            SortMode::ShortestPath => {
+                let mut ordered = Vec::with_capacity(children.len());
+                Self::sequence_group_nearest_neighbor(&mut children, &mut current_pos, &mut ordered);
+                ordered
+            }
             SortMode::OpenFirst => {
                 let mut open = Vec::new();
                 let mut interior = Vec::new();
@@ -2285,9 +2386,11 @@ impl Document {
                         outer.push(item);
                     }
                 }
-                open.extend(interior);
-                open.extend(outer);
-                open
+                let mut ordered = Vec::with_capacity(open.len() + interior.len() + outer.len());
+                Self::sequence_group_nearest_neighbor(&mut open, &mut current_pos, &mut ordered);
+                Self::sequence_group_nearest_neighbor(&mut interior, &mut current_pos, &mut ordered);
+                Self::sequence_group_nearest_neighbor(&mut outer, &mut current_pos, &mut ordered);
+                ordered
             }
             SortMode::InnerFirst => {
                 let mut interior = Vec::new();
@@ -2302,9 +2405,11 @@ impl Document {
                         outer.push(item);
                     }
                 }
-                interior.extend(outer);
-                interior.extend(open);
-                interior
+                let mut ordered = Vec::with_capacity(interior.len() + outer.len() + open.len());
+                Self::sequence_group_nearest_neighbor(&mut interior, &mut current_pos, &mut ordered);
+                Self::sequence_group_nearest_neighbor(&mut outer, &mut current_pos, &mut ordered);
+                Self::sequence_group_nearest_neighbor(&mut open, &mut current_pos, &mut ordered);
+                ordered
             }
             SortMode::MaxDistanceInterior => {
                 let mut open = Vec::new();
@@ -2319,58 +2424,87 @@ impl Document {
                         outer.push(item);
                     }
                 }
-                let mut current_pos = open.last().map(|p| p.end_point).unwrap_or(Point::ORIGIN);
-                let mut ordered_interior = Vec::with_capacity(interior.len());
-                Self::sequence_group_farthest_neighbor(&mut interior, &mut current_pos, &mut ordered_interior);
-                open.extend(ordered_interior);
-                open.extend(outer);
-                open
+                let mut ordered = Vec::with_capacity(open.len() + interior.len() + outer.len());
+                Self::sequence_group_nearest_neighbor(&mut open, &mut current_pos, &mut ordered);
+                Self::sequence_group_farthest_neighbor(&mut interior, &mut current_pos, &mut ordered);
+                Self::sequence_group_nearest_neighbor(&mut outer, &mut current_pos, &mut ordered);
+                ordered
             }
-            _ => children,
+            SortMode::Manual => children,
         }
     }
 
-    fn sequence_base_paths(&self, mut raw_paths: Vec<CutPathInfo>, mode: SortMode) -> Vec<CutPathInfo> {
+    fn sequence_base_paths(&self, raw_paths: Vec<CutPathInfo>, mode: SortMode) -> Vec<CutPathInfo> {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum GroupKey {
+            Logical(u64),
+            Entity(usize, usize),
+        }
+
+        if mode == SortMode::Manual {
+            return raw_paths;
+        }
+
+        let total_len = raw_paths.len();
+        let mut standalone = Vec::new();
+        let mut groups: std::collections::BTreeMap<GroupKey, Vec<CutPathInfo>> =
+            std::collections::BTreeMap::new();
+
+        for item in raw_paths {
+            if let Some(&gid) = self.entity_groups.get(&(item.layer_idx, item.entity_idx)) {
+                groups.entry(GroupKey::Logical(gid)).or_default().push(item);
+            } else if item.child_idx.is_some() {
+                groups
+                    .entry(GroupKey::Entity(item.layer_idx, item.entity_idx))
+                    .or_default()
+                    .push(item);
+            } else {
+                standalone.push(item);
+            }
+        }
+
+        let mut group_units: Vec<Vec<CutPathInfo>> = groups
+            .into_values()
+            .map(|g| Self::order_group_children_for_mode(g, mode))
+            .filter(|u| !u.is_empty())
+            .collect();
+
         match mode {
-            SortMode::Manual => raw_paths,
+            SortMode::Manual => unreachable!(),
             SortMode::LeftToRight => {
-                raw_paths.sort_by(|a, b| a.start_point.x.partial_cmp(&b.start_point.x).unwrap_or(std::cmp::Ordering::Equal));
-                raw_paths
+                let mut units: Vec<Vec<CutPathInfo>> =
+                    standalone.into_iter().map(|s| vec![s]).collect();
+                units.append(&mut group_units);
+                units.sort_by(|a, b| {
+                    let ax = a.first().map_or(0.0, |p| p.start_point.x);
+                    let bx = b.first().map_or(0.0, |p| p.start_point.x);
+                    ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                units.into_iter().flatten().collect()
             }
             SortMode::TopToBottom => {
-                raw_paths.sort_by(|a, b| b.start_point.y.partial_cmp(&a.start_point.y).unwrap_or(std::cmp::Ordering::Equal));
-                raw_paths
+                let mut units: Vec<Vec<CutPathInfo>> =
+                    standalone.into_iter().map(|s| vec![s]).collect();
+                units.append(&mut group_units);
+                units.sort_by(|a, b| {
+                    let ay = a.first().map_or(0.0, |p| p.start_point.y);
+                    let by = b.first().map_or(0.0, |p| p.start_point.y);
+                    by.partial_cmp(&ay).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                units.into_iter().flatten().collect()
             }
-            SortMode::ShortestPath | SortMode::OpenFirst | SortMode::InnerFirst | SortMode::MaxDistanceInterior => {
-                let total_len = raw_paths.len();
-                let mut standalone = Vec::new();
-                let mut groups: std::collections::BTreeMap<(usize, usize), Vec<CutPathInfo>> =
-                    std::collections::BTreeMap::new();
-
-                for item in raw_paths {
-                    if item.child_idx.is_some() {
-                        groups.entry((item.layer_idx, item.entity_idx)).or_default().push(item);
-                    } else {
-                        standalone.push(item);
-                    }
-                }
-
-                let mut group_units: Vec<Vec<CutPathInfo>> = groups
-                    .into_values()
-                    .map(|g| Self::order_group_children_for_mode(g, mode))
-                    .filter(|u| !u.is_empty())
-                    .collect();
-
+            SortMode::ShortestPath => {
                 let mut result = Vec::with_capacity(total_len);
                 let mut current_pos = Point::ORIGIN;
-
-                if mode == SortMode::ShortestPath {
-                    let mut units: Vec<Vec<CutPathInfo>> = standalone.into_iter().map(|s| vec![s]).collect();
-                    units.append(&mut group_units);
-                    Self::sequence_units_nearest_neighbor(&mut units, &mut current_pos, &mut result);
-                    return result;
-                }
-
+                let mut units: Vec<Vec<CutPathInfo>> =
+                    standalone.into_iter().map(|s| vec![s]).collect();
+                units.append(&mut group_units);
+                Self::sequence_units_nearest_neighbor(&mut units, &mut current_pos, &mut result);
+                result
+            }
+            SortMode::OpenFirst | SortMode::InnerFirst | SortMode::MaxDistanceInterior => {
+                let mut result = Vec::with_capacity(total_len);
+                let mut current_pos = Point::ORIGIN;
                 let mut bend_paths = Vec::new();
                 let mut interior_paths = Vec::new();
                 let mut outer_paths = Vec::new();
@@ -2695,7 +2829,7 @@ impl Document {
         let mut closed_polys: Vec<(usize, usize, Vec<Point>)> = Vec::new();
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            if !layer.visible || layer.is_obstacle || layer.is_travel {
+            if !layer.visible || layer.skip_cutting || layer.is_obstacle || layer.is_travel {
                 continue;
             }
             for (e_idx, ent) in layer.entities.iter().enumerate() {
@@ -2789,7 +2923,7 @@ impl Document {
         let mut max_y = f64::NEG_INFINITY;
         let mut any = false;
         for layer in &self.layers {
-            if !layer.visible || layer.is_obstacle || layer.is_travel {
+            if !layer.visible || layer.skip_cutting || layer.is_obstacle || layer.is_travel {
                 continue;
             }
             for ent in &layer.entities {
@@ -3981,12 +4115,13 @@ mod tests {
             }
         }
 
-        // 2. Grouped Entity::Group part: duplicate_selection and array_copy
+        // 2. Grouped multi-layer logical group part: duplicate_selection and array_copy
         {
             let mut doc = make_part_doc();
             let mut sel = vec![(0, 0), (1, 0), (1, 1), (1, 2), (2, 0)];
             doc.group_selection(&mut sel);
-            assert_eq!(sel.len(), 1);
+            assert_eq!(sel.len(), 5);
+            assert!(doc.selection_has_group(&sel));
 
             let _copy1 = doc.duplicate_selection(&sel, 130.0, 0.0);
             let _all = doc.array_copy(&sel, 2, 1, 260.0, 0.0);
@@ -4783,6 +4918,177 @@ mod tests {
             .map(|s| s.length_mm)
             .sum();
         assert!((override_len - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_merge_document_preserves_existing_and_merges_layers() {
+        let mut base = Document::new();
+        base.layers[0].entities.push(Entity::Circle {
+            center: Point::new(10.0, 10.0),
+            radius: 5.0,
+        });
+
+        let mut incoming = Document {
+            layers: vec![
+                {
+                    let mut l = Layer::new("Cut 1", Color::RED);
+                    l.entities.push(Entity::Circle {
+                        center: Point::new(30.0, 10.0),
+                        radius: 5.0,
+                    });
+                    l
+                },
+                {
+                    let mut l = Layer::new("Outer Profiles", Color::GREEN);
+                    l.entities.push(Entity::Circle {
+                        center: Point::new(50.0, 10.0),
+                        radius: 8.0,
+                    });
+                    l
+                },
+                Layer::new_travel(),
+            ],
+            ..Default::default()
+        };
+        incoming.ensure_travel_layer();
+
+        let imported_sel = base.merge_document(incoming);
+        assert_eq!(base.entity_count(), 3);
+        assert_eq!(base.layers.iter().filter(|l| l.is_travel).count(), 1);
+        assert!(base.layers.last().unwrap().is_travel);
+        // "Cut 1" had 1 entity, now has 2; "Outer Profiles" was inserted before Travel with 1 entity.
+        assert_eq!(base.layers[0].entities.len(), 2);
+        let outer_idx = base
+            .layers
+            .iter()
+            .position(|l| l.name == "Outer Profiles")
+            .expect("Outer Profiles layer should be added");
+        assert_eq!(imported_sel, vec![(0, 1), (outer_idx, 0)]);
+    }
+
+    #[test]
+    fn test_multilayer_group_preserves_layers_and_sorts_group_wise() {
+        let mut doc = Document::new();
+        // Layer 0 = Cut 1, Layer 1 = Mark / Engrave
+        // Group A (near x=10): 1 outer circle on Layer 0 + 1 engrave line on Layer 1
+        doc.layers[0].entities.push(Entity::Circle {
+            center: Point::new(10.0, 10.0),
+            radius: 5.0,
+        });
+        doc.layers[1].entities.push(Entity::Line {
+            start: Point::new(5.0, 10.0),
+            end: Point::new(15.0, 10.0),
+        });
+        // Group B (near x=100): 1 outer circle on Layer 0 + 1 engrave line on Layer 1
+        doc.layers[0].entities.push(Entity::Circle {
+            center: Point::new(100.0, 10.0),
+            radius: 5.0,
+        });
+        doc.layers[1].entities.push(Entity::Line {
+            start: Point::new(95.0, 10.0),
+            end: Point::new(105.0, 10.0),
+        });
+
+        let mut sel_a = vec![(0, 0), (1, 0)];
+        doc.group_selection(&mut sel_a);
+        // Layers must be preserved!
+        assert_eq!(doc.layers[0].entities.len(), 2);
+        assert_eq!(doc.layers[1].entities.len(), 2);
+        assert!(doc.selection_has_group(&sel_a));
+
+        let mut sel_b = vec![(0, 1), (1, 1)];
+        doc.group_selection(&mut sel_b);
+        assert_eq!(doc.layers[0].entities.len(), 2);
+        assert_eq!(doc.layers[1].entities.len(), 2);
+
+        // OpenFirst sort must finish all paths in Group A (engrave line first, then circle)
+        // before starting Group B (engrave line first, then circle).
+        let seq = doc.compute_cut_sequence_with_mode(SortMode::OpenFirst);
+        assert_eq!(seq.len(), 4);
+        assert_eq!((seq[0].layer_idx, seq[0].entity_idx), (1, 0));
+        assert_eq!((seq[1].layer_idx, seq[1].entity_idx), (0, 0));
+        assert_eq!((seq[2].layer_idx, seq[2].entity_idx), (1, 1));
+        assert_eq!((seq[3].layer_idx, seq[3].entity_idx), (0, 1));
+
+        // Ungrouping Group A must also preserve layers
+        doc.ungroup_selection(&mut sel_a);
+        assert_eq!(doc.layers[0].entities.len(), 2);
+        assert_eq!(doc.layers[1].entities.len(), 2);
+        assert!(!doc.selection_has_group(&[(0, 0), (1, 0)]));
+        assert!(doc.selection_has_group(&[(0, 1), (1, 1)]));
+    }
+
+    #[test]
+    fn test_skip_cutting_layer_excluded_from_cut_sequence() {
+        let mut doc = Document::new();
+        doc.layers[0].entities.push(Entity::Circle {
+            center: Point::new(20.0, 20.0),
+            radius: 10.0,
+        });
+        doc.layers[1].entities.push(Entity::Line {
+            start: Point::new(50.0, 50.0),
+            end: Point::new(80.0, 50.0),
+        });
+
+        // Both visible, neither skipped -> 2 cut paths
+        assert_eq!(doc.compute_cut_sequence().len(), 2);
+
+        // Skip Layer 0 from cutting while keeping it visible
+        doc.layers[0].skip_cutting = true;
+        assert!(doc.layers[0].visible);
+        let seq = doc.compute_cut_sequence();
+        assert_eq!(seq.len(), 1);
+        assert_eq!(seq[0].layer_idx, 1);
+
+        let traj = doc.build_motion_trajectory(Point::ORIGIN, 200.0);
+        assert!(!traj.is_empty());
+        // Only Layer 1 path should be in trajectory
+        assert_eq!(
+            traj.iter().filter(|s| !s.is_rapid).map(|s| s.path_index_1based).max(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn test_job_json_save_and_load_roundtrip() {
+        let mut doc = Document::new();
+        doc.layers[0].params.speed_mm_s = 42.5;
+        doc.layers[0].params.power_percent = 1.5;
+        doc.layers[0].skip_cutting = true;
+        doc.layers[0].entities.push(Entity::Circle {
+            center: Point::new(25.0, 35.0),
+            radius: 12.0,
+        });
+        doc.layers[1].entities.push(Entity::Line {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(50.0, 0.0),
+        });
+        doc.sort_mode = SortMode::InnerFirst;
+        doc.locked_entities.insert((0, 0));
+        doc.entity_groups.insert((0, 0), 1);
+        doc.entity_groups.insert((1, 0), 1);
+        doc.next_group_id = 1;
+        doc.microtabs.insert(
+            (0, 0),
+            MicrotabConfig {
+                count: 2,
+                width_mm: 1.5,
+                layer_name: Some("Mark / Engrave".to_string()),
+            },
+        );
+
+        let json = serde_json::to_string_pretty(&doc).expect("serialize job");
+        let loaded: Document = serde_json::from_str(&json).expect("deserialize job");
+
+        assert_eq!(loaded.layers[0].params.speed_mm_s, 42.5);
+        assert_eq!(loaded.layers[0].params.power_percent, 1.5);
+        assert!(loaded.layers[0].skip_cutting);
+        assert_eq!(loaded.entity_count(), 2);
+        assert_eq!(loaded.sort_mode, SortMode::InnerFirst);
+        assert!(loaded.locked_entities.contains(&(0, 0)));
+        assert_eq!(loaded.entity_groups.get(&(0, 0)), Some(&1));
+        assert_eq!(loaded.entity_groups.get(&(1, 0)), Some(&1));
+        assert_eq!(loaded.microtabs.get(&(0, 0)).map(|m| m.count), Some(2));
     }
 }
 

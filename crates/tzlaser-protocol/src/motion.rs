@@ -1095,6 +1095,8 @@ pub struct LiveCutContour {
     pub pierce_time_ms: u32,
     pub gas_on: bool,
     pub gas_between_paths: bool,
+    /// Rapid/travel speed in pulses/s from the Travel layer.
+    pub rapid_speed_pls_s: u32,
 }
 
 #[derive(Debug, Clone, Copy)]

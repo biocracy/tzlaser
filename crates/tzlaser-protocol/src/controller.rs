@@ -736,7 +736,8 @@ impl LaserController {
                             pending_xy_home_after_z = None;
                             active_xy_home_watch = None;
                             telemetry_clone.lock().unwrap().push_command(0.0, 0.0, 0.0, 0.0, false, Some("Stop"));
-                            if active_live_cut.take().is_some() {
+                            let was_live_cut = active_live_cut.take().is_some();
+                            if was_live_cut {
                                 for tpkt in build_live_cut_teardown_packets(|| {
                                     seq_clone.fetch_add(1, Ordering::Relaxed)
                                 }) {
@@ -749,32 +750,37 @@ impl LaserController {
                                     false,
                                     0.0,
                                 ) {
-                                    let _ = socket.send_to(&mpkt.encode(), target_addr);
+                                    let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                                 }
                                 for spkt in build_set_shutter_packets(
                                     || seq_clone.fetch_add(1, Ordering::Relaxed),
                                     false,
                                 ) {
-                                    let _ = socket.send_to(&spkt.encode(), target_addr);
+                                    let _ = send_and_wait_ack(&socket, &spkt, &mut buf);
                                 }
                                 let s_gas = seq_clone.fetch_add(1, Ordering::Relaxed);
-                                let _ = socket.send_to(
-                                    &build_set_do_packet(s_gas, 12, false).encode(),
-                                    target_addr,
+                                let _ = send_and_wait_ack(
+                                    &socket,
+                                    &build_set_do_packet(s_gas, 12, false),
+                                    &mut buf,
                                 );
                             }
                             remote_laser_firing = false;
-                            if active_fifo.take().is_some() {
+                            let had_fifo = active_fifo.take().is_some();
+                            if had_fifo {
                                 for fpkt in build_fifo_finish_packets(|| {
                                     seq_clone.fetch_add(1, Ordering::Relaxed)
                                 }) {
                                     let _ = send_and_wait_ack(&socket, &fpkt, &mut buf);
                                 }
                             }
-                            let (p1, _p2) = build_stop_packets(|| {
+                            let (p1, p2) = build_stop_packets(|| {
                                 seq_clone.fetch_add(1, Ordering::Relaxed)
                             });
-                            let _ = socket.send_to(&p1.encode(), target_addr);
+                            let _ = send_and_wait_ack(&socket, &p1, &mut buf);
+                            if was_live_cut || had_fifo {
+                                let _ = send_and_wait_ack(&socket, &p2, &mut buf);
+                            }
                             pending_stop_p2_at = Some(Instant::now() + Duration::from_millis(140));
 
                             if let Some(ref zs) = z_socket {
@@ -795,7 +801,7 @@ impl LaserController {
                                     st.is_live_cutting = false;
                                     st.z_pos_sensor
                                 };
-                                if !at_upper {
+                                if was_live_cut || !at_upper {
                                     pending_z_home_after_cal_stop_at =
                                         Some(Instant::now() + Duration::from_millis(80));
                                 } else {
@@ -2126,15 +2132,58 @@ impl LaserController {
                                 let dx = c.start_pulses.0 - cur_x;
                                 let dy = c.start_pulses.1 - cur_y;
                                 if dx != 0 || dy != 0 {
+                                    if pending_stop_p2_at.take().is_some() {
+                                        let s_rst = seq_clone.fetch_add(1, Ordering::Relaxed);
+                                        let p2 = Packet::write_request(
+                                            s_rst,
+                                            registers::REG_COMMAND,
+                                            vec![2],
+                                        );
+                                        let _ = send_and_wait_ack(&socket, &p2, &mut buf);
+                                        thread::sleep(Duration::from_millis(25));
+                                    }
+                                    if last_r1004 != 0 {
+                                        let s_en = seq_clone.fetch_add(1, Ordering::Relaxed);
+                                        let en = Packet::write_request(
+                                            s_en,
+                                            registers::REG_ENABLE_FLAG,
+                                            vec![1],
+                                        );
+                                        let _ = send_and_wait_ack(&socket, &en, &mut buf);
+                                        last_r1004 = 0;
+                                    }
+                                    let rapid_pls = if c.rapid_speed_pls_s > 0 {
+                                        c.rapid_speed_pls_s.clamp(200, 500_000)
+                                    } else {
+                                        jog_cfg.jog_speed.max(200)
+                                    };
+                                    let rapid_cfg = JogConfig {
+                                        min_speed: rapid_pls.min(500).max(rapid_pls / 2),
+                                        jog_speed: rapid_pls,
+                                        accel: (rapid_pls * 10).clamp(10_000, 500_000),
+                                    };
                                     let s = seq_clone.fetch_add(1, Ordering::Relaxed);
-                                    let pkt = build_xy_move_packet(s, dx, dy, &jog_cfg);
-                                    let _ = socket.send_to(&pkt.encode(), target_addr);
+                                    let pkt = build_xy_move_packet(s, dx, dy, &rapid_cfg);
+                                    let _ = send_and_wait_ack(&socket, &pkt, &mut buf);
                                     let dist_pls = ((dx as f64).hypot(dy as f64)).max(1.0);
-                                    let est_s = (dist_pls / 400.0) + 3.0;
+                                    let rapid_rate = (rapid_cfg.jog_speed.max(100) as f64).max(400.0);
+                                    let est_s = (dist_pls / rapid_rate) * 2.0 + 5.0;
+                                    eprintln!(
+                                        "[LIVE-CUT] Rapid to contour {}/{}: cur=({}, {}) target=({}, {}) dx={} dy={} speed={} pls/s",
+                                        lc.idx + 1,
+                                        lc.contours.len(),
+                                        cur_x,
+                                        cur_y,
+                                        c.start_pulses.0,
+                                        c.start_pulses.1,
+                                        dx,
+                                        dy,
+                                        rapid_cfg.jog_speed,
+                                    );
                                     lc.stage = LiveCutStage::WaitRapid {
                                         target_x: c.start_pulses.0,
                                         target_y: c.start_pulses.1,
-                                        deadline: Instant::now() + Duration::from_secs_f64(est_s.clamp(3.0, 45.0)),
+                                        deadline: Instant::now() + Duration::from_secs_f64(est_s.clamp(5.0, 300.0)),
                                     };
                                 } else {
                                     if let Some(ref zs) = z_socket {
@@ -2153,12 +2202,14 @@ impl LaserController {
                             target_y,
                             deadline,
                         } => {
-                            let (cur_x, cur_y) = {
+                            let (cur_x, cur_y, is_moving_now) = {
                                 let st = status_clone.lock().unwrap();
-                                (st.pos_x, st.pos_y)
+                                (st.pos_x, st.pos_y, st.is_moving)
                             };
-                            let arrived = (cur_x - target_x).abs() <= 2 && (cur_y - target_y).abs() <= 2;
-                            if arrived || Instant::now() >= deadline {
+                            let arrived = (cur_x - target_x).abs() <= 2
+                                && (cur_y - target_y).abs() <= 2
+                                && !is_moving_now;
+                            if arrived {
                                 let c = &lc.contours[lc.idx];
                                 if let Some(ref zs) = z_socket {
                                     let raw_follow = build_z_follow_packet(500, c.cut_height_um);
@@ -2168,6 +2219,23 @@ impl LaserController {
                                     started_at: Instant::now(),
                                     deadline: Instant::now() + Duration::from_secs(15),
                                 };
+                            } else if Instant::now() >= deadline {
+                                eprintln!(
+                                    "[LIVE-CUT] Rapid move to ({}, {}) timed out at ({}, {}) -> aborting!",
+                                    target_x, target_y, cur_x, cur_y
+                                );
+                                for tpkt in build_live_cut_teardown_packets(|| {
+                                    seq_clone.fetch_add(1, Ordering::Relaxed)
+                                }) {
+                                    let _ = send_and_wait_ack(&socket, &tpkt, &mut buf);
+                                }
+                                if let Some(ref zs) = z_socket {
+                                    let raw_stop = build_z_stop_packet();
+                                    send_z_cmd_with_ack(zs, &raw_stop, &mut z_buf, &mut z_status_seen, &mut latest_z);
+                                    let raw_home = build_z_home_packet();
+                                    send_z_cmd_with_ack(zs, &raw_home, &mut z_buf, &mut z_status_seen, &mut latest_z);
+                                }
+                                keep_lc = false;
                             }
                         }
                         LiveCutStage::WaitZFollow { started_at, deadline } => {

@@ -52,6 +52,9 @@ pub fn render_layer_popup(
             if !doc.layers[layer_idx].is_travel {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.checkbox(&mut doc.layers[layer_idx].visible, "Visible");
+                    if !doc.layers[layer_idx].is_obstacle {
+                        ui.checkbox(&mut doc.layers[layer_idx].skip_cutting, "Skip Cut");
+                    }
                 });
             }
         });
