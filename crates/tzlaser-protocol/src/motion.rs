@@ -60,6 +60,23 @@ pub mod remote_buttons {
     pub const ANY_STOP: u32 = STOP | STOP_REMOTE;
     /// Sticky modifier/mode state bits in the upper byte of R1042 that may remain set when no action key is held.
     pub const STICKY_FLAGS: u32 = STEP_FLAG | FAST_FLAG | FN_MOD;
+    /// All remote button/flag bits currently handled or ignored-as-sticky by the controller driver.
+    pub const HANDLED_BITS: u32 = ANY_STOP
+        | GUIDE
+        | CLEAR
+        | GAS
+        | SPEED
+        | SHUTTER
+        | LASER_FIRE
+        | X_MINUS
+        | X_PLUS
+        | Y_MINUS
+        | Y_PLUS
+        | Z_MINUS
+        | Z_PLUS
+        | W_MINUS
+        | W_PLUS
+        | STICKY_FLAGS;
 }
 
 /// Decode a wireless remote control button bitmask (`R1042`) into a continuous jog `(Axis, direction)`.
@@ -131,6 +148,21 @@ pub fn format_remote_button(mask: u32) -> String {
         "Key"
     };
     format!("{} (0x{:X})", name, key)
+}
+
+/// Format an unassigned/unregistered remote button bitmask with bit indices and raw R1042/R1043 values.
+pub fn format_unassigned_remote_bits(unassigned_mask: u32, r42: u32, r43: u32) -> String {
+    let bits: Vec<String> = (0..32)
+        .filter(|b| (unassigned_mask & (1u32 << b)) != 0)
+        .map(|b| b.to_string())
+        .collect();
+    format!(
+        "{} [bits=[{}], R1042=0x{:08X}, R1043=0x{:08X}]",
+        format_remote_button(unassigned_mask),
+        bits.join(","),
+        r42,
+        r43
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1798,6 +1830,21 @@ mod tests {
         assert!(st_laser.laser_on);
         assert_eq!(remote_buttons::SHUTTER, 0x0010_0000);
         assert_eq!(remote_buttons::LASER_FIRE, 0x1000_0000);
+    }
+
+    #[test]
+    fn test_unassigned_remote_button_detection() {
+        // Handled buttons are excluded
+        assert_eq!(remote_buttons::X_PLUS & !remote_buttons::HANDLED_BITS, 0);
+        assert_eq!(remote_buttons::SHUTTER & !remote_buttons::HANDLED_BITS, 0);
+        assert_eq!(remote_buttons::ANY_STOP & !remote_buttons::HANDLED_BITS, 0);
+
+        // Unassigned buttons (e.g. FRAME or unknown bit 7) are detected and formatted
+        let unassigned = remote_buttons::FRAME & !remote_buttons::HANDLED_BITS;
+        assert_ne!(unassigned, 0);
+        let msg = format_unassigned_remote_bits(unassigned, unassigned, 0);
+        assert!(msg.contains("Frame"));
+        assert!(msg.contains("bits=[5]"));
     }
 }
 

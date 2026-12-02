@@ -608,6 +608,11 @@ impl eframe::App for TzlaserApp {
         for msg in self.panel_state.pending_logs.drain(..) {
             self.console.log(ConsoleLevel::Motion, msg);
         }
+        if let Some(ref c) = self.controller {
+            for msg in c.drain_logs() {
+                self.console.log(ConsoleLevel::Warn, msg);
+            }
+        }
         if is_connected != self.last_logged_connected {
             self.last_logged_connected = is_connected;
             if is_connected {

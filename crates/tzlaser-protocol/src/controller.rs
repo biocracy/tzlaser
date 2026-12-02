@@ -14,9 +14,9 @@ use crate::motion::{
     build_xy_move_packet, build_z_calibrate_packet, build_z_follow_packet,
     build_z_handshake_packets, build_z_home_packet, build_z_jog_packet, build_z_poll_packet,
     build_z_retract_packet, build_z_stop_packet, decode_remote_jog, decode_z_poll_response,
-    decode_z_poll_telemetry, fifo_flags, registers, remote_buttons, Axis, CalibrationMonitor,
-    HomeConfig, JogConfig, LiveCutContour, MachineStatus, SignalTelemetry,
-    CONTINUOUS_JOG_PULSES_XY, CONTINUOUS_JOG_PULSES_Z, DEFAULT_Z_JOG_SPEED,
+    decode_z_poll_telemetry, fifo_flags, format_unassigned_remote_bits, registers, remote_buttons,
+    Axis, CalibrationMonitor, HomeConfig, JogConfig, LiveCutContour, MachineStatus,
+    SignalTelemetry, CONTINUOUS_JOG_PULSES_XY, CONTINUOUS_JOG_PULSES_Z, DEFAULT_Z_JOG_SPEED,
 };
 use crate::packet::{Opcode, Packet};
 use crate::sc2000_ref::{build_sc2000_fifo_frame, build_set_do_packet, InterpItem, InterpItemCmd};
@@ -50,6 +50,7 @@ pub struct LaserController {
     target_addr: SocketAddr,
     status: Arc<Mutex<MachineStatus>>,
     telemetry: Arc<Mutex<SignalTelemetry>>,
+    pending_logs: Arc<Mutex<Vec<String>>>,
     running: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     _seq: Arc<AtomicU16>,
@@ -62,12 +63,14 @@ impl LaserController {
         let (command_tx, command_rx) = std::sync::mpsc::channel::<Command>();
         let status = Arc::new(Mutex::new(MachineStatus::default()));
         let telemetry = Arc::new(Mutex::new(SignalTelemetry::new()));
+        let pending_logs = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicBool::new(true));
         let connected = Arc::new(AtomicBool::new(false));
         let seq = Arc::new(AtomicU16::new(0));
 
         let status_clone = Arc::clone(&status);
         let telemetry_clone = Arc::clone(&telemetry);
+        let logs_clone = Arc::clone(&pending_logs);
         let running_clone = Arc::clone(&running);
         let connected_clone = Arc::clone(&connected);
         let seq_clone = Arc::clone(&seq);
@@ -1066,10 +1069,25 @@ impl LaserController {
                 // 5. Receive all queued incoming responses from Port 502
                 while let Ok((n, src)) = socket.recv_from(&mut buf) {
                     if src != target_addr {
+                        if src.ip() == target_addr.ip() {
+                            let msg = format!(
+                                "[CONTROLLER] Unregistered UDP packet from {} ({} bytes): {}",
+                                src,
+                                n,
+                                format_hex_preview(&buf[..n], 32)
+                            );
+                            eprintln!("{}", msg);
+                            if let Ok(mut logs) = logs_clone.lock() {
+                                if logs.len() < 256 {
+                                    logs.push(msg);
+                                }
+                            }
+                        }
                         continue;
                     }
                     had_activity = true;
-                    if let Ok(pkt) = Packet::decode(&buf[..n]) {
+                    match Packet::decode(&buf[..n]) {
+                        Ok(pkt) => {
                         connected_clone.store(true, Ordering::Relaxed);
 
                         // Re-run board init if never initialized or if R1004 reports uninitialized state (0x00880000)
@@ -1164,6 +1182,22 @@ impl LaserController {
                             let rising_mask = new_st.remote_button_mask & !prev_remote_mask;
                             let falling_mask = prev_remote_mask & !new_st.remote_button_mask;
                             prev_remote_mask = new_st.remote_button_mask;
+
+                            let unassigned_rising = rising_mask & !remote_buttons::HANDLED_BITS;
+                            if unassigned_rising != 0 {
+                                let r42 = pkt.data.get(42).copied().unwrap_or(0);
+                                let r43 = pkt.data.get(43).copied().unwrap_or(0);
+                                let msg = format!(
+                                    "[CONTROLLER] Unassigned remote button: {}",
+                                    format_unassigned_remote_bits(unassigned_rising, r42, r43)
+                                );
+                                eprintln!("{}", msg);
+                                if let Ok(mut logs) = logs_clone.lock() {
+                                    if logs.len() < 256 {
+                                        logs.push(msg);
+                                    }
+                                }
+                            }
 
                             if (rising_mask & remote_buttons::ANY_STOP) != 0 {
                                 auto_stop_at = None;
@@ -1655,6 +1689,36 @@ impl LaserController {
                                 st.laser_freq_hz,
                                 st.gas_valve_open,
                             );
+                        } else if pkt.opcode != Opcode::WriteRegisters {
+                            let msg = format!(
+                                "[CONTROLLER :502] Unregistered packet {:?} seq={} addr={} count={} data_len={}",
+                                pkt.opcode,
+                                pkt.seq,
+                                pkt.addr,
+                                pkt.count,
+                                pkt.data.len()
+                            );
+                            eprintln!("{}", msg);
+                            if let Ok(mut logs) = logs_clone.lock() {
+                                if logs.len() < 256 {
+                                    logs.push(msg);
+                                }
+                            }
+                        }
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "[CONTROLLER :502] Unrecognized raw packet ({} bytes, {}): {}",
+                                n,
+                                e,
+                                format_hex_preview(&buf[..n], 32)
+                            );
+                            eprintln!("{}", msg);
+                            if let Ok(mut logs) = logs_clone.lock() {
+                                if logs.len() < 256 {
+                                    logs.push(msg);
+                                }
+                            }
                         }
                     }
                 }
@@ -1726,6 +1790,18 @@ impl LaserController {
                                         clearance_mm.unwrap_or(0.0)
                                     ));
                                     break;
+                                }
+                            } else {
+                                let msg = format!(
+                                    "[CONTROLLER :999] Unregistered packet ({} bytes): {}",
+                                    n,
+                                    format_hex_preview(&z_buf[..n], 32)
+                                );
+                                eprintln!("{}", msg);
+                                if let Ok(mut logs) = logs_clone.lock() {
+                                    if logs.len() < 256 {
+                                        logs.push(msg);
+                                    }
                                 }
                             }
                         }
@@ -2396,6 +2472,7 @@ impl LaserController {
             target_addr,
             status,
             telemetry,
+            pending_logs,
             running,
             connected,
             _seq: seq,
@@ -2506,9 +2583,31 @@ impl LaserController {
         Arc::clone(&self.telemetry)
     }
 
+    /// Drain any diagnostic messages emitted by the controller thread (e.g. unassigned remote buttons or unknown packets).
+    pub fn drain_logs(&self) -> Vec<String> {
+        if let Ok(mut logs) = self.pending_logs.lock() {
+            logs.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn target_addr(&self) -> SocketAddr {
         self.target_addr
     }
+}
+
+fn format_hex_preview(bytes: &[u8], max_len: usize) -> String {
+    let shown = bytes.len().min(max_len);
+    let mut s = bytes[..shown]
+        .iter()
+        .map(|b| format!("{:02X}", b))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if bytes.len() > max_len {
+        s.push_str(&format!(" ... (+{} bytes)", bytes.len() - max_len));
+    }
+    s
 }
 
 impl Drop for LaserController {
