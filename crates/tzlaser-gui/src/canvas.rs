@@ -753,6 +753,7 @@ pub fn render_canvas(
     paused_points_mm: &[Point],
     active_pause_mm: Option<Point>,
     can_context_menu: bool,
+    allow_geometry_edit: bool,
     completed_before_path_1based: Option<usize>,
     initial_rapid_waypoints: &[Point],
     active_frame_polygon: &[Point],
@@ -821,7 +822,12 @@ pub fn render_canvas(
     let primary_released = ui.input(|i| i.pointer.button_released(PointerButton::Primary));
     let is_shift = ui.input(|i| i.modifiers.shift);
 
-    if state.draw_tool != DrawTool::None {
+    if !allow_geometry_edit {
+        state.draw_tool = DrawTool::None;
+        state.manual_sort_active = false;
+        state.is_dragging_selection = false;
+    }
+    if allow_geometry_edit && state.draw_tool != DrawTool::None {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if state.draw_anchor.is_some() || !state.draw_spline_pts.is_empty() {
                 state.draw_anchor = None;
@@ -1043,14 +1049,15 @@ pub fn render_canvas(
     }
 
     // Process drag motion
-    if !state.manual_sort_active && !doc.is_selection_locked(selection) {
+    if allow_geometry_edit && !state.manual_sort_active && !doc.is_selection_locked(selection) {
         if response.drag_started_by(PointerButton::Primary) && state.is_dragging_selection && !selection.is_empty() {
             history.record(doc, selection, "Move Selection");
         }
     }
 
     if response.dragged_by(PointerButton::Primary) {
-        if !state.manual_sort_active
+        if allow_geometry_edit
+            && !state.manual_sort_active
             && state.is_dragging_selection
             && !selection.is_empty()
             && !doc.is_selection_locked(selection)
@@ -1109,7 +1116,7 @@ pub fn render_canvas(
     }
 
     // 4. Keyboard Arrow Nudge & Delete
-    if !selection.is_empty() && response.hovered() {
+    if allow_geometry_edit && !selection.is_empty() && response.hovered() {
         let is_locked = doc.is_selection_locked(selection);
         let step = state.active_step_mm;
         let mut key_dx = 0.0;
@@ -1839,7 +1846,12 @@ pub fn render_canvas(
     }
 
     // 7B. Live Rubberband Preview & Dimension Callout while Drawing
-    if state.draw_tool != DrawTool::None {
+    if !allow_geometry_edit {
+        state.draw_tool = DrawTool::None;
+        state.manual_sort_active = false;
+        state.is_dragging_selection = false;
+    }
+    if allow_geometry_edit && state.draw_tool != DrawTool::None {
         if let Some(hover_pos) = response.hover_pos() {
             let curr = state.screen_to_world(hover_pos, origin_screen);
             let preview_stroke = Stroke::new(1.8_f32, Color32::from_rgb(0, 225, 255));
@@ -2115,17 +2127,19 @@ pub fn render_canvas(
                                 state.pending_continue_from_point = Some(menu.point_mm);
                                 close_menu = true;
                             }
-                            ui.add_space(2.0);
-                            let start_btn = egui::Button::new(
-                                egui::RichText::new("Set starting point here")
-                                    .size(12.5)
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(45, 92, 145));
-                            if ui.add(start_btn).clicked() {
-                                state.pending_set_start_point = Some((path_idx, menu.point_mm));
-                                close_menu = true;
+                            if allow_geometry_edit {
+                                ui.add_space(2.0);
+                                let start_btn = egui::Button::new(
+                                    egui::RichText::new("Set starting point here")
+                                        .size(12.5)
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(45, 92, 145));
+                                if ui.add(start_btn).clicked() {
+                                    state.pending_set_start_point = Some((path_idx, menu.point_mm));
+                                    close_menu = true;
+                                }
                             }
                         } else {
                             ui.label(

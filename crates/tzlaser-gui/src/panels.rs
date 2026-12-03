@@ -2046,7 +2046,15 @@ pub fn render_right_panels(
 
                 ui.add_space(6.0);
 
-                // Jog Mode & Step Selection
+                let is_actively_running = (panel_state.run_mode != RunMode::Idle
+                    && !panel_state.is_paused)
+                    || status.is_live_cutting;
+                let is_job_active = panel_state.run_mode != RunMode::Idle
+                    || panel_state.is_paused
+                    || status.is_live_cutting;
+
+                // Jog Mode & Step Selection (disabled during active cutting; re-enabled when paused)
+                ui.add_enabled_ui(!is_actively_running, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Jog Mode:").strong());
                     let is_step = matches!(panel_state.jog_mode, JogMode::Step(_));
@@ -2132,7 +2140,10 @@ pub fn render_right_panels(
                     if let Some(bg) = fill {
                         btn = btn.fill(bg);
                     }
-                    let resp = ui.add_sized(btn_size, btn).on_hover_text(hover);
+                    let resp = ui
+                        .add_enabled_ui(!is_actively_running, |ui| ui.add_sized(btn_size, btn))
+                        .inner
+                        .on_hover_text(hover);
                     let dot_center = egui::pos2(resp.rect.right() - 7.5, resp.rect.top() + 7.5);
                     if limit_active {
                         ui.painter().circle_filled(
@@ -2337,9 +2348,10 @@ pub fn render_right_panels(
                 let spacing_x = ui.spacing().item_spacing.x;
                 let run_btn_w = ((ui.available_width() - spacing_x) / 2.0).floor().max(95.0);
                 let has_pause = panel_state.paused_checkpoint.is_some();
-                let can_pause = panel_state.run_mode != RunMode::Idle && !panel_state.is_paused;
-                let can_continue = panel_state.is_paused && has_pause;
-                let can_step = panel_state.is_paused && has_pause;
+                let can_pause = is_actively_running;
+                let can_continue = panel_state.is_paused && has_pause && !is_actively_running;
+                let can_step = panel_state.is_paused && has_pause && !is_actively_running;
+                let can_start = is_connected && !is_actively_running;
 
                 // Row 1: (Start, Pause)
                 ui.horizontal(|ui| {
@@ -2355,7 +2367,7 @@ pub fn render_right_panels(
                     let start_btn = Button::new(RichText::new(start_label).size(13.0).color(Color32::WHITE).strong())
                         .fill(start_fill);
                     if ui
-                        .add_enabled_ui(is_connected, |ui| ui.add_sized([run_btn_w, 30.0], start_btn))
+                        .add_enabled_ui(can_start, |ui| ui.add_sized([run_btn_w, 30.0], start_btn))
                         .inner
                         .on_hover_text(if has_pause {
                             "Restart cutting job from the beginning (discards pause checkpoint)"
@@ -2419,7 +2431,8 @@ pub fn render_right_panels(
                     )
                     .fill(dry_fill);
                     if ui
-                        .add_sized([run_btn_w, 30.0], dry_btn)
+                        .add_enabled_ui(!is_job_active, |ui| ui.add_sized([run_btn_w, 30.0], dry_btn))
+                        .inner
                         .on_hover_text(if is_connected {
                             "Move physical cutting head along toolpaths without firing the laser"
                         } else {
@@ -2494,6 +2507,7 @@ pub fn render_right_panels(
                 ui.add_space(4.0);
 
                 // Row 3: (Frame, Follower)
+                ui.add_enabled_ui(!is_actively_running, |ui| {
                 ui.horizontal(|ui| {
                     let frame_btn = Button::new(
                         RichText::new("🔲 Frame")
@@ -2771,6 +2785,7 @@ pub fn render_right_panels(
 
                 // Row 6: (Home, Z-Home)
                 ui.horizontal(|ui| {
+                    let can_home = is_connected && !is_job_active;
                     let home_fill = if is_connected {
                         if status.is_homing_xy || status.is_homing_z {
                             Color32::from_rgb(165, 115, 25)
@@ -2785,7 +2800,7 @@ pub fn render_right_panels(
                     let home_btn = Button::new(RichText::new("🏠 Home").size(12.5).color(Color32::WHITE).strong())
                         .fill(home_fill);
                     if ui
-                        .add_enabled_ui(is_connected, |ui| ui.add_sized([run_btn_w, 28.0], home_btn))
+                        .add_enabled_ui(can_home, |ui| ui.add_sized([run_btn_w, 28.0], home_btn))
                         .inner
                         .on_hover_text(format!(
                             "Home all 3 axes (Z up to sensor, then X/Y toward {})",
@@ -2817,7 +2832,7 @@ pub fn render_right_panels(
                     let z_home_btn = Button::new(RichText::new("⬆ Z-Home").size(12.5).color(Color32::WHITE).strong())
                         .fill(z_home_fill);
                     if ui
-                        .add_enabled_ui(is_connected, |ui| ui.add_sized([run_btn_w, 28.0], z_home_btn))
+                        .add_enabled_ui(can_home, |ui| ui.add_sized([run_btn_w, 28.0], z_home_btn))
                         .inner
                         .on_hover_text("Home Z-axis only (raise head Z-up until upper capacitive/limit sensor triggers)")
                         .on_disabled_hover_text("Connect to machine controller to home Z-axis")
@@ -2828,6 +2843,7 @@ pub fn render_right_panels(
                             *status_message = "Homing Z-axis (moving Z-up to sensor)...".to_string();
                         }
                     }
+                });
                 });
 
                 // Pause Buffer Card (visible when a paused checkpoint is active)
@@ -2944,6 +2960,7 @@ pub fn render_right_panels(
                             });
                     });
                 }
+                });
 
                 ui.add_space(6.0);
             });
@@ -2954,9 +2971,16 @@ pub fn render_right_panels(
         // ==========================================
         // 3. CUTTING LAYERS LEGEND (Click a layer for Properties & DB Pop-up)
         // ==========================================
+        let is_actively_running = (panel_state.run_mode != RunMode::Idle
+            && !panel_state.is_paused)
+            || status.is_live_cutting;
+        let is_job_active = panel_state.run_mode != RunMode::Idle
+            || panel_state.is_paused
+            || status.is_live_cutting;
         CollapsingHeader::new(RichText::new("🎨 Cutting Layers").strong().size(14.0))
             .default_open(true)
             .show(ui, |ui| {
+                ui.add_enabled_ui(!is_actively_running, |ui| {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new("Click a layer to edit parameters & DB profiles:")
@@ -3079,7 +3103,10 @@ pub fn render_right_panels(
                 )
                 .fill(Color32::from_rgb(26, 46, 40));
                 if ui
-                    .add_sized([ui.available_width(), 26.0], add_layer_btn)
+                    .add_enabled_ui(!is_job_active, |ui| {
+                        ui.add_sized([ui.available_width(), 26.0], add_layer_btn)
+                    })
+                    .inner
                     .on_hover_text("Create a new custom layer (preserved when running Auto-Classify)")
                     .clicked()
                 {
@@ -3087,6 +3114,7 @@ pub fn render_right_panels(
                     panel_state.active_layer_popup = Some(new_idx);
                     *status_message = format!("Added custom layer '{}'.", doc.layers[new_idx].name);
                 }
+                });
             });
     });
 }

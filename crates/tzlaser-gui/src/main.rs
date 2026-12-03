@@ -486,19 +486,38 @@ impl eframe::App for TzlaserApp {
             }
         }
 
-        // Global Keyboard Shortcuts: Cmd+Z (Undo) and Cmd+Shift+Z / Cmd+Y (Redo)
-        let cmd = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        let shift = ctx.input(|i| i.modifiers.shift);
-        if cmd && !shift && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-            if let Some(desc) = self.history.undo(&mut self.document, &mut self.selection) {
-                self.status_message = format!("Undo: {}", desc);
-            }
+        let is_actively_running = (self.panel_state.run_mode != panels::RunMode::Idle
+            && !self.panel_state.is_paused)
+            || self.status.is_live_cutting;
+        let is_job_active = self.panel_state.run_mode != panels::RunMode::Idle
+            || self.panel_state.is_paused
+            || self.status.is_live_cutting;
+
+        if is_actively_running {
+            self.panel_state.active_layer_popup = None;
+            self.ribbon_state.show_jog_presets_dialog = false;
+            self.ribbon_state.show_sensor_cal_dialog = false;
         }
-        if (cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::Z)))
-            || (cmd && ctx.input(|i| i.key_pressed(egui::Key::Y)))
-        {
-            if let Some(desc) = self.history.redo(&mut self.document, &mut self.selection) {
-                self.status_message = format!("Redo: {}", desc);
+        if is_job_active {
+            self.canvas_state.draw_tool = canvas::DrawTool::None;
+            self.canvas_state.manual_sort_active = false;
+        }
+
+        // Global Keyboard Shortcuts: Cmd+Z (Undo) and Cmd+Shift+Z / Cmd+Y (Redo)
+        if !is_job_active {
+            let cmd = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+            let shift = ctx.input(|i| i.modifiers.shift);
+            if cmd && !shift && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                if let Some(desc) = self.history.undo(&mut self.document, &mut self.selection) {
+                    self.status_message = format!("Undo: {}", desc);
+                }
+            }
+            if (cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::Z)))
+                || (cmd && ctx.input(|i| i.key_pressed(egui::Key::Y)))
+            {
+                if let Some(desc) = self.history.redo(&mut self.document, &mut self.selection) {
+                    self.status_message = format!("Redo: {}", desc);
+                }
             }
         }
 
@@ -714,8 +733,8 @@ impl eframe::App for TzlaserApp {
                 .map(|c| c.point_mm)
                 .collect();
             let active_pause_mm = self.panel_state.paused_checkpoint.map(|c| c.point_mm);
-            let can_context_menu =
-                self.panel_state.run_mode == panels::RunMode::Idle || self.panel_state.is_paused;
+            let can_context_menu = !is_actively_running;
+            let allow_geometry_edit = !is_job_active;
             let completed_before = self.panel_state.completed_before_path_1based();
             let initial_rapid = self.panel_state.initial_rapid_waypoints();
             render_canvas(
@@ -730,6 +749,7 @@ impl eframe::App for TzlaserApp {
                 &paused_points_mm,
                 active_pause_mm,
                 can_context_menu,
+                allow_geometry_edit,
                 completed_before,
                 &initial_rapid,
                 &self.panel_state.active_frame_polygon,
@@ -804,8 +824,8 @@ impl eframe::App for TzlaserApp {
             }
         });
 
-        // 5. Floating Selection Coordinates & D-Pad Nudge Pop-up Window (hidden during interactive manual sort)
-        if !self.canvas_state.manual_sort_active {
+        // 5. Floating Selection Coordinates & D-Pad Nudge Pop-up Window (hidden during job run/pause and manual sort)
+        if !is_job_active && !self.canvas_state.manual_sort_active {
             let head_world = panels::head_world_mm(&self.status, &self.pulse_config);
             render_selection_hud(
                 ctx,
@@ -820,25 +840,29 @@ impl eframe::App for TzlaserApp {
             );
         }
 
-        // 6. Floating Layer Properties & DB Pop-up Window (opened by clicking a layer in the right legend)
-        layer_popup::render_layer_popup(
-            ctx,
-            &mut self.panel_state,
-            &mut self.document,
-            &mut self.status_message,
-        );
+        // 6. Floating Layer Properties & DB Pop-up Window (available when stopped or paused; disabled during active cut)
+        if !is_actively_running {
+            layer_popup::render_layer_popup(
+                ctx,
+                &mut self.panel_state,
+                &mut self.document,
+                &mut self.status_message,
+            );
+        }
 
-        // 7. Table & Machine Properties Pop-up Window (opened from Ribbon → ⚙ Properties → 📐 Table Properties)
-        properties_window::render_properties_window(
-            ctx,
-            &mut self.props_window_state,
-            &mut self.pulse_config,
-            &mut self.canvas_state,
-            &mut self.panel_state,
-            &self.controller,
-            &self.status,
-            &mut self.status_message,
-        );
+        // 7. Table & Machine Properties Pop-up Window (disabled during active cut)
+        if !is_actively_running {
+            properties_window::render_properties_window(
+                ctx,
+                &mut self.props_window_state,
+                &mut self.pulse_config,
+                &mut self.canvas_state,
+                &mut self.panel_state,
+                &self.controller,
+                &self.status,
+                &mut self.status_message,
+            );
+        }
 
         // 8. Initial Connection Homing Prompt
         if self.panel_state.show_home_prompt {

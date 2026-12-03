@@ -232,6 +232,12 @@ pub fn render_ribbon(
     status_message: &mut String,
 ) {
     poll_file_dialog(state, doc, selection, history, status_message);
+    let is_actively_running = (panel_state.run_mode != crate::panels::RunMode::Idle
+        && !panel_state.is_paused)
+        || status.is_live_cutting;
+    let is_job_active = panel_state.run_mode != crate::panels::RunMode::Idle
+        || panel_state.is_paused
+        || status.is_live_cutting;
     // 1. Top Ribbon Tab Bar & Quick Access
     ui.horizontal(|ui| {
         // App Logo: Ţlaser (Romanian letter Ţ with cedilla)
@@ -253,7 +259,7 @@ pub fn render_ribbon(
         } else {
             Color32::from_rgb(32, 34, 40)
         };
-        let can_undo = history.can_undo();
+        let can_undo = !is_job_active && history.can_undo();
         let undo_desc = history.undo_description().unwrap_or("Undo");
         let undo_btn = Button::new(RichText::new("↩").size(13.0).color(if can_undo { Color32::WHITE } else { disabled_icon_fg }))
             .fill(quick_btn_bg);
@@ -263,7 +269,7 @@ pub fn render_ribbon(
             }
         }
 
-        let can_redo = history.can_redo();
+        let can_redo = !is_job_active && history.can_redo();
         let redo_desc = history.redo_description().unwrap_or("Redo");
         let redo_btn = Button::new(RichText::new("↪").size(13.0).color(if can_redo { Color32::WHITE } else { disabled_icon_fg }))
             .fill(quick_btn_bg);
@@ -330,7 +336,14 @@ pub fn render_ribbon(
                     ("○", "CONNECTING...", Color32::YELLOW)
                 };
 
-                if ui.add(Button::new(RichText::new("Disconnect").size(11.0).color(Color32::LIGHT_RED)).fill(Color32::from_rgb(45, 25, 25))).clicked() {
+                if ui
+                    .add_enabled(
+                        !is_actively_running,
+                        Button::new(RichText::new("Disconnect").size(11.0).color(Color32::LIGHT_RED))
+                            .fill(Color32::from_rgb(45, 25, 25)),
+                    )
+                    .clicked()
+                {
                     *controller = None;
                     *status_message = "Disconnected from machine controller.".to_string();
                 }
@@ -339,7 +352,7 @@ pub fn render_ribbon(
             } else {
                 let connect_btn = Button::new(RichText::new("🔌 Connect").size(11.5).color(Color32::WHITE))
                     .fill(Color32::from_rgb(30, 85, 150));
-                if ui.add(connect_btn).clicked() {
+                if ui.add_enabled(!is_actively_running, connect_btn).clicked() {
                     if let Ok(addr) = panel_state.target_ip.parse::<SocketAddr>() {
                         let c = LaserController::new(addr);
                         let (min_speed, jog_speed, accel) = pulse_config.jog_pulses_params();
@@ -380,20 +393,36 @@ pub fn render_ribbon(
         .stroke(Stroke::new(1.0_f32, ribbon_body_stroke))
         .show(ui, |ui| {
             match state.active_tab {
-                RibbonTab::File => render_file_tab(ui, state, doc, selection, history, status_message),
-                RibbonTab::Draw => render_draw_tab(ui, state, doc, selection, history, canvas_state, status_message),
-                RibbonTab::Profiles => render_profiles_tab(ui, state, doc, selection, history, canvas_state, pulse_config, status_message),
+                RibbonTab::File => {
+                    ui.add_enabled_ui(!is_job_active, |ui| {
+                        render_file_tab(ui, state, doc, selection, history, status_message);
+                    });
+                }
+                RibbonTab::Draw => {
+                    ui.add_enabled_ui(!is_job_active, |ui| {
+                        render_draw_tab(ui, state, doc, selection, history, canvas_state, status_message);
+                    });
+                }
+                RibbonTab::Profiles => {
+                    ui.add_enabled_ui(!is_job_active, |ui| {
+                        render_profiles_tab(ui, state, doc, selection, history, canvas_state, pulse_config, status_message);
+                    });
+                }
                 RibbonTab::View => render_view_tab(ui, doc, canvas_state),
-                RibbonTab::LaserTable => render_laser_table_tab(
-                    ui,
-                    state,
-                    pulse_config,
-                    props_window_state,
-                    canvas_state,
-                    panel_state,
-                    controller,
-                    status_message,
-                ),
+                RibbonTab::LaserTable => {
+                    ui.add_enabled_ui(!is_actively_running, |ui| {
+                        render_laser_table_tab(
+                            ui,
+                            state,
+                            pulse_config,
+                            props_window_state,
+                            canvas_state,
+                            panel_state,
+                            controller,
+                            status_message,
+                        );
+                    });
+                }
             }
         });
 
