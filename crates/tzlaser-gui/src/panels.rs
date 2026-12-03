@@ -70,6 +70,9 @@ pub struct PanelState {
     pub sim_cut_power_pct: f32,
     pub sim_cut_freq_hz: f32,
     pub sim_cut_gas_on: bool,
+    pub sim_travel_speed_mm_s: f64,
+    pub nozzle_touch_retries: u8,
+    pub nozzle_touch_retry_at: Option<std::time::Instant>,
 }
 
 impl Default for PanelState {
@@ -117,6 +120,9 @@ impl Default for PanelState {
             sim_cut_power_pct: 80.0,
             sim_cut_freq_hz: 5000.0,
             sim_cut_gas_on: true,
+            sim_travel_speed_mm_s: 20.0,
+            nozzle_touch_retries: 0,
+            nozzle_touch_retry_at: None,
         }
     }
 }
@@ -247,7 +253,9 @@ fn build_trajectory_fifo_ticks_inner(
         }
     };
     let seg_speed = |s: &MotionSegment| -> f64 {
-        if live_base_power_pct.is_some() && !s.is_rapid && s.power_pct_override.is_some() {
+        if s.is_rapid {
+            s.speed_mm_s.clamp(3.0, 500.0)
+        } else if live_base_power_pct.is_some() && s.power_pct_override.is_some() {
             s.speed_mm_s.clamp(3.0, 100.0)
         } else {
             default_speed
@@ -651,6 +659,9 @@ impl PanelState {
         self.pause_buffer.clear();
         self.active_frame_polygon.clear();
         self.reset_filtered_velocity();
+        self.nozzle_touch_retries = 0;
+        self.nozzle_touch_retry_at = None;
+        self.sim_travel_speed_mm_s = doc.travel_speed_mm_s(20.0);
         if let Some(layer) = doc.layers.iter().find(|l| l.visible && !l.entities.is_empty()) {
             self.sim_cut_power_pct = layer.params.power_percent as f32;
             self.sim_cut_freq_hz = layer.params.frequency_hz as f32;
@@ -841,9 +852,10 @@ impl PanelState {
         }
         let origin = origin_world_mm(pulses_cfg);
         let seq = doc.compute_cut_sequence();
-        let travel_mm_s = doc.travel_speed_mm_s(20.0);
+        let travel_mm_s = doc.travel_speed_mm_s(20.0).min(500.0);
+        self.sim_travel_speed_mm_s = travel_mm_s;
         let ppm_xy = 0.5 * (pulses_cfg.pulses_per_mm_x.max(1.0) + pulses_cfg.pulses_per_mm_y.max(1.0));
-        let rapid_speed_pls_s = (travel_mm_s * ppm_xy).round().clamp(200.0, 500_000.0) as u32;
+        let rapid_speed_pls_s = (travel_mm_s * ppm_xy).round().clamp(200.0, 150_000.0) as u32;
         let mut contours: Vec<tzlaser_protocol::LiveCutContour> = Vec::new();
         let mut i = 0;
         while i < self.trajectory.len() {
@@ -916,8 +928,10 @@ impl PanelState {
             return;
         }
         self.pending_logs.push(format!(
-            "[LIVE-CUT] Dispatching {} contour(s) to hardware (Z follower + laser PWM + gas).",
-            contours.len()
+            "[LIVE-CUT] Dispatching {} contour(s) to hardware (travel={:.1} mm/s = {} pls/s).",
+            contours.len(),
+            travel_mm_s,
+            rapid_speed_pls_s
         ));
         self.hw_fifo_total_secs = self.estimated_job_secs.max(1.0);
         self.hw_fifo_started_at = Some(std::time::Instant::now());
@@ -941,6 +955,8 @@ impl PanelState {
         self.pause_buffer.clear();
         self.active_frame_polygon.clear();
         self.reset_filtered_velocity();
+        self.nozzle_touch_retries = 0;
+        self.nozzle_touch_retry_at = None;
         status.laser_on = false;
         status.laser_power_pct = 0.0;
         status.laser_freq_hz = 0.0;
@@ -1244,6 +1260,7 @@ impl PanelState {
         let cp = self.paused_checkpoint.take()?;
         let exclusion_polys = doc.all_obstacle_exclusion_polygons();
         let rapid_speed = doc.travel_speed_mm_s(20.0);
+        self.sim_travel_speed_mm_s = rapid_speed;
 
         let mut new_traj: Vec<MotionSegment> = Vec::new();
         let return_dist = current_head.distance(cp.point_mm);
@@ -1561,11 +1578,29 @@ impl PanelState {
             return Some("Motion stopped by remote Stop button.".to_string());
         }
         if self.run_mode == RunMode::Cutting && status.nozzle_touch_alarm {
-            self.stop_run(controller, status);
-            return Some(
-                "ALARM: Cutting head touching sheet metal! Cutting aborted and head retracted."
-                    .to_string(),
-            );
+            self.pause_run(controller, status, pulses_cfg);
+            if let Some(ref c) = controller {
+                if c.is_connected() {
+                    c.home_z();
+                }
+            }
+            if self.nozzle_touch_retries < 3 {
+                self.nozzle_touch_retries += 1;
+                self.nozzle_touch_retry_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(700));
+                let msg = format!(
+                    "⚠ Nozzle touch detected — retracting Z and retrying ({}/3)...",
+                    self.nozzle_touch_retries
+                );
+                self.pending_logs.push(msg.clone());
+                return Some(msg);
+            } else {
+                self.nozzle_touch_retries = 0;
+                self.nozzle_touch_retry_at = None;
+                let msg = "ALARM: Cutting head touched sheet 3 times — job PAUSED at checkpoint. Inspect sheet and press Continue.".to_string();
+                self.pending_logs.push(msg.clone());
+                return Some(msg);
+            }
         }
 
         let now = std::time::Instant::now();
@@ -1792,14 +1827,16 @@ impl PanelState {
                             .pulses_per_mm_x
                             .max(pulses_cfg.pulses_per_mm_y)
                             .max(10.0);
-                        let rapid_pls = (100.0 * ppm).round().clamp(500.0, 200_000.0) as u32;
+                        let rapid_pls = (self.sim_travel_speed_mm_s.clamp(1.0, 500.0) * ppm)
+                            .round()
+                            .clamp(200.0, 150_000.0) as u32;
                         c.move_xy(
                             dx_p,
                             dy_p,
                             tzlaser_protocol::JogConfig {
-                                min_speed: (rapid_pls / 10).max(100),
+                                min_speed: (rapid_pls / 10).clamp(200, 10_000),
                                 jog_speed: rapid_pls,
-                                accel: (rapid_pls * 10).max(2_000),
+                                accel: (rapid_pls * 8).clamp(10_000, 500_000),
                             },
                         );
                     }

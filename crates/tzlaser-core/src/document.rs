@@ -1120,13 +1120,13 @@ impl Document {
         }
     }
 
-    /// Effective rapid/empty-move travel speed from the Empty Move / Travel layer (or fallback).
+    /// Effective rapid/empty-move travel speed from the Empty Move / Travel layer (or fallback), capped at 500 mm/s (0.5 m/s).
     pub fn travel_speed_mm_s(&self, fallback_mm_s: f64) -> f64 {
         self.layers
             .iter()
             .find(|l| l.is_travel)
-            .map(|l| l.params.speed_mm_s.max(1.0))
-            .unwrap_or_else(|| fallback_mm_s.max(10.0))
+            .map(|l| l.params.speed_mm_s.clamp(1.0, 500.0))
+            .unwrap_or_else(|| fallback_mm_s.clamp(10.0, 500.0))
     }
 
     pub fn bounding_box(&self) -> Option<Rect> {

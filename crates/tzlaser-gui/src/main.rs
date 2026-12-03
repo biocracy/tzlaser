@@ -320,6 +320,43 @@ impl eframe::App for TzlaserApp {
 
         // Advance active Start / Dry-Cut simulation along toolpaths
         let hw_connected = self.controller.as_ref().map_or(false, |c| c.is_connected());
+        if self.panel_state.is_paused {
+            if let Some(retry_at) = self.panel_state.nozzle_touch_retry_at {
+                let now = std::time::Instant::now();
+                if now >= retry_at && !self.status.nozzle_touch_alarm {
+                    self.panel_state.nozzle_touch_retry_at = None;
+                    let current_head = {
+                        let (origin_world, _, _) = self.canvas_state.origin_world_and_axes();
+                        Point::new(
+                            origin_world.x + self.pulse_config.pulses_to_mm_x(self.status.pos_x),
+                            origin_world.y + self.pulse_config.pulses_to_mm_y(self.status.pos_y),
+                        )
+                    };
+                    if let Some(msg) =
+                        self.panel_state
+                            .continue_run(&self.document, current_head, &self.controller)
+                    {
+                        self.status_message = msg;
+                        if self.panel_state.run_mode == panels::RunMode::Cutting {
+                            self.panel_state.start_hw_live_cut(
+                                &self.document,
+                                &self.controller,
+                                &self.pulse_config,
+                            );
+                        }
+                    }
+                } else if now >= retry_at + std::time::Duration::from_secs(2) {
+                    // Nozzle still touching after Z-retract -> stay paused for operator inspection
+                    self.panel_state.nozzle_touch_retry_at = None;
+                    self.panel_state.nozzle_touch_retries = 0;
+                    self.status_message =
+                        "ALARM: Nozzle still touching sheet after Z-retract — job PAUSED at checkpoint."
+                            .to_string();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
         if self.panel_state.run_mode != panels::RunMode::Idle && !self.panel_state.is_paused {
             if let Some(done_msg) = self.panel_state.tick_simulation(
                 &self.controller,

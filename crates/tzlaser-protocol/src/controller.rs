@@ -153,17 +153,24 @@ impl LaserController {
                 laser_pwm: u8,
             }
             let mut active_fifo: Option<FifoStreamState> = None;
+            let mut nozzle_touch_streak: u8 = 0;
 
             enum LiveCutStage {
                 StartContour,
                 WaitRapid {
                     target_x: i32,
                     target_y: i32,
+                    started_at: Instant,
+                    seen_moving: bool,
                     deadline: Instant,
                 },
                 WaitZFollow { started_at: Instant, deadline: Instant },
                 StreamingFifo,
-                WaitZRetract { until: Instant },
+                WaitZRetract {
+                    started_at: Instant,
+                    target_d9: u32,
+                    deadline: Instant,
+                },
             }
             struct LiveCutState {
                 contours: Vec<LiveCutContour>,
@@ -1741,6 +1748,15 @@ impl LaserController {
                                         st.is_connected = true;
                                     }
                                     st.apply_z_telemetry(zt);
+                                    // Debounce nozzle-touch-sheet alarm (`d4 & 0x20`) over 4 consecutive polls (~200 ms)
+                                    // and ignore during calibration (7) or active retract (3) so spatter/EMI glitches
+                                    // during piercing/cutting do not falsely abort the job.
+                                    if zt.nozzle_touch_alarm && zt.state_code != 7 && zt.state_code != 3 {
+                                        nozzle_touch_streak = nozzle_touch_streak.saturating_add(1);
+                                    } else {
+                                        nozzle_touch_streak = 0;
+                                    }
+                                    st.nozzle_touch_alarm = nozzle_touch_streak >= 4;
                                     telemetry_clone.lock().unwrap().set_aux_state(
                                         st.capacitance_pf,
                                         st.laser_power_pct,
@@ -1783,6 +1799,7 @@ impl LaserController {
                                     }
                                 } else if zt.z_velocity > 0
                                     && zt.state_code != 7
+                                    && zt.state_code != 4
                                     && clearance_mm.map_or(false, |c| c < -0.10)
                                 {
                                     mat_line_stop = Some(format!(
@@ -2114,10 +2131,10 @@ impl LaserController {
                                             st.gas_valve_open,
                                         );
                                     }
-                                    if let Some(ref zs) = z_socket {
+                                    let target_d9 = if let Some(ref zs) = z_socket {
                                         let current_d9 = (-latest_z.0).max(0) as u32;
-                                        let target_d9 = current_d9.saturating_sub(c.up_height_pulses);
-                                        let raw_ret = build_z_retract_packet(2000, target_d9);
+                                        let td9 = current_d9.saturating_sub(c.up_height_pulses);
+                                        let raw_ret = build_z_retract_packet(2000, td9);
                                         send_z_cmd_with_ack(
                                             zs,
                                             &raw_ret,
@@ -2125,9 +2142,14 @@ impl LaserController {
                                             &mut z_status_seen,
                                             &mut latest_z,
                                         );
-                                    }
+                                        td9
+                                    } else {
+                                        0
+                                    };
                                     lc.stage = LiveCutStage::WaitZRetract {
-                                        until: Instant::now() + Duration::from_millis(1800),
+                                        started_at: Instant::now(),
+                                        target_d9,
+                                        deadline: Instant::now() + Duration::from_millis(1800),
                                     };
                                 }
                             }
@@ -2229,14 +2251,14 @@ impl LaserController {
                                         last_r1004 = 0;
                                     }
                                     let rapid_pls = if c.rapid_speed_pls_s > 0 {
-                                        c.rapid_speed_pls_s.clamp(200, 500_000)
+                                        c.rapid_speed_pls_s.clamp(200, 150_000)
                                     } else {
                                         jog_cfg.jog_speed.max(200)
                                     };
                                     let rapid_cfg = JogConfig {
-                                        min_speed: rapid_pls.min(500).max(rapid_pls / 2),
+                                        min_speed: (rapid_pls / 10).clamp(200, 10_000),
                                         jog_speed: rapid_pls,
-                                        accel: (rapid_pls * 10).clamp(10_000, 500_000),
+                                        accel: (rapid_pls * 8).clamp(10_000, 500_000),
                                     };
                                     let s = seq_clone.fetch_add(1, Ordering::Relaxed);
                                     let pkt = build_xy_move_packet(s, dx, dy, &rapid_cfg);
@@ -2259,6 +2281,8 @@ impl LaserController {
                                     lc.stage = LiveCutStage::WaitRapid {
                                         target_x: c.start_pulses.0,
                                         target_y: c.start_pulses.1,
+                                        started_at: Instant::now(),
+                                        seen_moving: false,
                                         deadline: Instant::now() + Duration::from_secs_f64(est_s.clamp(5.0, 300.0)),
                                     };
                                 } else {
@@ -2276,15 +2300,23 @@ impl LaserController {
                         LiveCutStage::WaitRapid {
                             target_x,
                             target_y,
+                            started_at,
+                            ref mut seen_moving,
                             deadline,
                         } => {
                             let (cur_x, cur_y, is_moving_now) = {
                                 let st = status_clone.lock().unwrap();
                                 (st.pos_x, st.pos_y, st.is_moving)
                             };
-                            let arrived = (cur_x - target_x).abs() <= 2
-                                && (cur_y - target_y).abs() <= 2
-                                && !is_moving_now;
+                            if is_moving_now {
+                                *seen_moving = true;
+                            }
+                            let arrived = ((cur_x - target_x).abs() <= 10
+                                && (cur_y - target_y).abs() <= 10
+                                && !is_moving_now)
+                                || (*seen_moving
+                                    && !is_moving_now
+                                    && started_at.elapsed() >= Duration::from_millis(120));
                             if arrived {
                                 let c = &lc.contours[lc.idx];
                                 if let Some(ref zs) = z_socket {
@@ -2444,8 +2476,27 @@ impl LaserController {
                             }
                         }
                         LiveCutStage::StreamingFifo => {}
-                        LiveCutStage::WaitZRetract { until } => {
-                            if Instant::now() >= until {
+                        LiveCutStage::WaitZRetract {
+                            started_at,
+                            target_d9,
+                            deadline,
+                        } => {
+                            let (cur_d9, z_vel, z_state, z_upper) = {
+                                let st = status_clone.lock().unwrap();
+                                (
+                                    (-st.pos_z).max(0) as u32,
+                                    st.z_velocity,
+                                    st.z_state_code,
+                                    st.z_pos_sensor,
+                                )
+                            };
+                            let retracted = z_socket.is_none()
+                                || Instant::now() >= deadline
+                                || (started_at.elapsed() >= Duration::from_millis(80)
+                                    && (z_upper
+                                        || cur_d9 <= target_d9.saturating_add(50)
+                                        || (z_state != 3 && z_vel.abs() <= 50)));
+                            if retracted {
                                 lc.idx += 1;
                                 lc.stage = LiveCutStage::StartContour;
                             }

@@ -142,13 +142,15 @@ pub fn render_layer_popup(
             .num_columns(2)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
+                let is_travel_layer = doc.layers[layer_idx].is_travel;
                 let params = &mut doc.layers[layer_idx].params;
 
                 ui.label(RichText::new("Speed:").strong());
+                let max_spd = if is_travel_layer { 500.0 } else { 2000.0 };
                 if ui
                     .add(
                         DragValue::new(&mut params.speed_mm_s)
-                            .range(0.5..=2000.0)
+                            .range(0.5..=max_spd)
                             .speed(1.0)
                             .suffix(" mm/s"),
                     )
