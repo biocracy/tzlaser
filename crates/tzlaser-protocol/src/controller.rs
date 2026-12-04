@@ -6,16 +6,16 @@ use std::time::{Duration, Instant};
 
 use crate::motion::{
     build_fifo_finish_packets, build_fifo_packet_with_laser,
-    build_fifo_packet_with_per_tick_laser, build_fifo_start_packets,
-    build_init_packets,
+    build_fifo_packet_with_per_tick_laser, build_fifo_packet_with_per_tick_laser_and_freqs,
+    build_fifo_start_packets, build_init_packets,
     build_initial_enable_packets, build_jog_packet, build_live_cut_setup_packets,
     build_live_cut_teardown_packets, build_manual_laser_packets, build_set_shutter_packets,
     build_stop_packets, build_xy_home_packets,
     build_xy_move_packet, build_z_calibrate_packet, build_z_follow_packet,
     build_z_handshake_packets, build_z_home_packet, build_z_jog_packet, build_z_poll_packet,
     build_z_retract_packet, build_z_stop_packet, decode_remote_jog, decode_z_poll_response,
-    decode_z_poll_telemetry, fifo_flags, format_unassigned_remote_bits, registers, remote_buttons,
-    Axis, CalibrationMonitor, HomeConfig, JogConfig, LiveCutContour, MachineStatus,
+    decode_z_poll_telemetry, fifo_flags, format_unassigned_remote_bits, pwm_period_reg, registers,
+    remote_buttons, Axis, CalibrationMonitor, HomeConfig, JogConfig, LiveCutContour, MachineStatus,
     SignalTelemetry, CONTINUOUS_JOG_PULSES_XY, CONTINUOUS_JOG_PULSES_Z, DEFAULT_Z_JOG_SPEED,
 };
 use crate::packet::{Opcode, Packet};
@@ -39,7 +39,7 @@ pub enum Command {
     SetFollowerServo(bool),
     SetRedPointer(bool),
     SetShutter(bool),
-    SetManualLaser { on: bool, power_pct: f32 },
+    SetManualLaser { on: bool, power_pct: f32, freq_hz: u32 },
     LaserPulse { duration_ms: u32, power_pct: f32 },
     SetGas { gas_type: u8, open: bool },
 }
@@ -139,6 +139,8 @@ impl LaserController {
             struct FifoStreamState {
                 ticks: Vec<(i8, i8, u8)>,
                 tick_pwms: Vec<u8>,
+                tick_freqs: Vec<u16>,
+                last_freq_hz: u16,
                 cursor: usize,
                 fifo_seq: u32,
                 estimated_free: u32,
@@ -635,6 +637,8 @@ impl LaserController {
                             active_fifo = Some(FifoStreamState {
                                 ticks,
                                 tick_pwms: Vec::new(),
+                                tick_freqs: Vec::new(),
+                                last_freq_hz: 0,
                                 cursor: 0,
                                 fifo_seq: last_r1022.wrapping_add(1),
                                 estimated_free: 8000,
@@ -759,6 +763,7 @@ impl LaserController {
                                     || seq_clone.fetch_add(1, Ordering::Relaxed),
                                     false,
                                     0.0,
+                                    0,
                                 ) {
                                     let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                                 }
@@ -982,13 +987,14 @@ impl LaserController {
                                     || seq_clone.fetch_add(1, Ordering::Relaxed),
                                     false,
                                     0.0,
+                                    0,
                                 ) {
                                     let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                                 }
                                 remote_laser_firing = false;
                             }
                         }
-                        Command::SetManualLaser { on, power_pct } => {
+                        Command::SetManualLaser { on, power_pct, freq_hz } => {
                             if on && !status_clone.lock().unwrap().shutter_open {
                                 eprintln!("[LASER] Ignored manual Laser ON: Shutter is closed.");
                                 continue;
@@ -997,6 +1003,7 @@ impl LaserController {
                                 || seq_clone.fetch_add(1, Ordering::Relaxed),
                                 on,
                                 power_pct,
+                                freq_hz,
                             ) {
                                 let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                             }
@@ -1298,6 +1305,7 @@ impl LaserController {
                                         || seq_clone.fetch_add(1, Ordering::Relaxed),
                                         false,
                                         0.0,
+                                        0,
                                     ) {
                                         let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                                     }
@@ -1310,6 +1318,7 @@ impl LaserController {
                                         || seq_clone.fetch_add(1, Ordering::Relaxed),
                                         true,
                                         20.0,
+                                        1000,
                                     ) {
                                         let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                                     }
@@ -1323,6 +1332,7 @@ impl LaserController {
                                     || seq_clone.fetch_add(1, Ordering::Relaxed),
                                     false,
                                     0.0,
+                                    0,
                                 ) {
                                     let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                                 }
@@ -1961,31 +1971,47 @@ impl LaserController {
                         && sent_this_iter < 16
                     {
                         let avail = (fifo.estimated_free - 60) as usize;
-                        let take = (fifo.ticks.len() - fifo.cursor).min(60).min(avail);
-                        if take == 0 {
-                            break;
-                        }
-                        let chunk = &fifo.ticks[fifo.cursor..fifo.cursor + take];
                         let s = seq_clone.fetch_add(1, Ordering::Relaxed);
-                        let pkt = if fifo.is_live_cut && !fifo.tick_pwms.is_empty() {
-                            build_fifo_packet_with_per_tick_laser(
+                        let (pkt, consumed, emitted) = if fifo.is_live_cut && !fifo.tick_freqs.is_empty() {
+                            build_fifo_packet_with_per_tick_laser_and_freqs(
                                 s,
                                 fifo.fifo_seq,
-                                chunk,
-                                &fifo.tick_pwms[fifo.cursor..fifo.cursor + take],
+                                &fifo.ticks[fifo.cursor..],
+                                &fifo.tick_pwms[fifo.cursor..],
+                                &fifo.tick_freqs[fifo.cursor..],
+                                &mut fifo.last_freq_hz,
+                                avail,
                             )
                         } else {
-                            build_fifo_packet_with_laser(
-                                s,
-                                fifo.fifo_seq,
-                                chunk,
-                                fifo.laser_pwm,
-                            )
+                            let take = (fifo.ticks.len() - fifo.cursor).min(60).min(avail);
+                            if take == 0 {
+                                break;
+                            }
+                            let chunk = &fifo.ticks[fifo.cursor..fifo.cursor + take];
+                            let pkt = if fifo.is_live_cut && !fifo.tick_pwms.is_empty() {
+                                build_fifo_packet_with_per_tick_laser(
+                                    s,
+                                    fifo.fifo_seq,
+                                    chunk,
+                                    &fifo.tick_pwms[fifo.cursor..fifo.cursor + take],
+                                )
+                            } else {
+                                build_fifo_packet_with_laser(
+                                    s,
+                                    fifo.fifo_seq,
+                                    chunk,
+                                    fifo.laser_pwm,
+                                )
+                            };
+                            (pkt, take, take)
                         };
+                        if consumed == 0 {
+                            break;
+                        }
                         let _ = send_and_wait_ack(&socket, &pkt, &mut buf);
-                        fifo.cursor += take;
+                        fifo.cursor += consumed;
                         fifo.fifo_seq = fifo.fifo_seq.wrapping_add(1);
-                        fifo.estimated_free = fifo.estimated_free.saturating_sub(take as u32);
+                        fifo.estimated_free = fifo.estimated_free.saturating_sub(emitted as u32);
                         sent_this_iter += 1;
                     }
 
@@ -2101,6 +2127,7 @@ impl LaserController {
                                 || seq_clone.fetch_add(1, Ordering::Relaxed),
                                 false,
                                 0.0,
+                                0,
                             ) {
                                 let _ = send_and_wait_ack(&socket, &mpkt, &mut buf);
                             }
@@ -2373,7 +2400,7 @@ impl LaserController {
                                     && z_vel.abs() <= 100;
                                 if settled {
                                     // Step 3: Set PWM frequency (while 124=1), start Gas, then Shutter + FIFO setup
-                                    let pwm_freq_reg = (62_500u32 / (c.freq_hz as u32).max(50)).clamp(10, 5_000);
+                                    let pwm_freq_reg = pwm_period_reg(c.freq_hz as u32);
                                     let s_freq = seq_clone.fetch_add(1, Ordering::Relaxed);
                                     let _ = send_and_wait_ack(
                                         &socket,
@@ -2392,6 +2419,7 @@ impl LaserController {
                                         || seq_clone.fetch_add(1, Ordering::Relaxed),
                                         last_raw_pos.0,
                                         last_raw_pos.1,
+                                        c.power_pct,
                                     ) {
                                         let _ = send_and_wait_ack(&socket, &spkt, &mut buf);
                                     }
@@ -2425,6 +2453,18 @@ impl LaserController {
                                         }
                                         v.extend_from_slice(pwms);
                                         v
+                                    } else if c.tick_freqs.is_some() {
+                                        vec![default_pwm; full_ticks.len()]
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let full_freqs = if let Some(ref freqs) = c.tick_freqs {
+                                        let mut v = Vec::with_capacity(pierce_ticks + freqs.len());
+                                        if pierce_ticks > 0 {
+                                            v.resize(pierce_ticks, c.freq_hz);
+                                        }
+                                        v.extend_from_slice(freqs);
+                                        v
                                     } else {
                                         Vec::new()
                                     };
@@ -2441,6 +2481,8 @@ impl LaserController {
                                     active_fifo = Some(FifoStreamState {
                                         ticks: full_ticks,
                                         tick_pwms: full_pwms,
+                                        tick_freqs: full_freqs,
+                                        last_freq_hz: c.freq_hz,
                                         cursor: 0,
                                         fifo_seq: base_seq,
                                         estimated_free: 7900,
@@ -2601,10 +2643,10 @@ impl LaserController {
         let _ = self.command_tx.send(Command::SetShutter(open));
     }
 
-    pub fn set_manual_laser(&self, on: bool, power_pct: f32) {
+    pub fn set_manual_laser(&self, on: bool, power_pct: f32, freq_hz: u32) {
         let _ = self
             .command_tx
-            .send(Command::SetManualLaser { on, power_pct });
+            .send(Command::SetManualLaser { on, power_pct, freq_hz });
     }
 
     pub fn set_z_material_config(&self, material_thickness_mm: f64, pulses_per_mm_z: f64) {

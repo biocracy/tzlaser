@@ -912,6 +912,7 @@ impl PanelState {
                 start_pulses: (start_px, start_py),
                 ticks,
                 tick_pwms: Some(tick_pwms),
+                tick_freqs: None,
                 cut_height_um: (params.cut_height_mm.clamp(0.1, 10.0) * 1000.0).round() as u32,
                 up_height_pulses: (params.up_height_mm.clamp(0.5, 100.0)
                     * pulses_cfg.pulses_per_mm_z.max(1.0))
@@ -2674,12 +2675,17 @@ pub fn render_right_panels(
                             status.laser_on = true;
                             if let Some(ref c) = controller {
                                 if c.is_connected() {
-                                    c.set_manual_laser(true, pulses_cfg.test_pulse_power_pct);
+                                    c.set_manual_laser(
+                                        true,
+                                        pulses_cfg.test_pulse_power_pct,
+                                        pulses_cfg.test_pulse_freq_hz,
+                                    );
                                 }
                             }
                             *status_message = format!(
-                                "Manual Laser ON ({:.0}%).",
-                                pulses_cfg.test_pulse_power_pct
+                                "Manual Laser ON ({:.0}% @ {} Hz).",
+                                pulses_cfg.test_pulse_power_pct,
+                                pulses_cfg.test_pulse_freq_hz
                             );
                         } else if laser_resp.clicked() || laser_resp.drag_started() {
                             *status_message =
@@ -2690,7 +2696,7 @@ pub fn render_right_panels(
                         status.laser_on = false;
                         if let Some(ref c) = controller {
                             if c.is_connected() {
-                                c.set_manual_laser(false, 0.0);
+                                c.set_manual_laser(false, 0.0, 0);
                             }
                         }
                         *status_message = "Manual Laser OFF.".to_string();

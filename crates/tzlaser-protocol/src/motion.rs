@@ -685,7 +685,7 @@ pub fn build_init_packets(mut seq_gen: impl FnMut() -> u16) -> Vec<Packet> {
         Packet::write_request(seq_gen(), 1204, vec![0x8000_0000]),
         Packet::write_request(seq_gen(), 1408, vec![0xFFFF_FFFF]),
         Packet::write_request(seq_gen(), 1408, vec![0x7FFF_FFFF]),
-        Packet::write_request(seq_gen(), 1208, vec![10_000]),
+        Packet::write_request(seq_gen(), 1208, vec![0]),
         Packet::write_request(
             seq_gen(),
             registers::REG_MODE_CTRL,
@@ -831,6 +831,22 @@ pub fn build_fifo_packet_with_laser(
     Packet::write_request(seq, registers::REG_FIFO_DATA, payload)
 }
 
+/// Compute the controller PWM period register value (`62_500 / freq_hz`) for `REG 1216` (`0x04C0`),
+/// matching `NCModule.dll` `setPWM` (`0x10049a90`: `0xf424 / freq_hz`).
+/// At `1000 Hz`, this yields `62`.
+pub fn pwm_period_reg(freq_hz: u32) -> u32 {
+    (62_500u32 / freq_hz.max(1)).clamp(1, 5_000)
+}
+
+/// Encode an inline SC2000 FIFO PWM-frequency change item (`0x1000_0000`),
+/// matching `NCModule.dll` `fillFifo` (`FUN_1004e480` at `0x1004e8e0`):
+/// - `word0 = 0x1000_0000`
+/// - `word1 = ((62_500 / freq_hz) & 0x7FFF) | 0x8000`
+pub fn encode_fifo_pwm_freq_item(freq_hz: u32) -> (u32, u32) {
+    let period = pwm_period_reg(freq_hz) & 0x7FFF;
+    (0x1000_0000, period | 0x8000)
+}
+
 /// Build a Port 502 Motion FIFO packet (`REG_FIFO_DATA = 100`) with per-tick PWM duty
 /// (`0` for laser-off microtabs, `1..=100` for cutting/engraving) aligned 1:1 with `ticks`.
 pub fn build_fifo_packet_with_per_tick_laser(
@@ -852,6 +868,58 @@ pub fn build_fifo_packet_with_per_tick_laser(
         payload.push(0);
     }
     Packet::write_request(seq, registers::REG_FIFO_DATA, payload)
+}
+
+/// Build a Port 502 Motion FIFO packet (`REG_FIFO_DATA = 100`) with per-tick PWM duty
+/// and inline `0x1000_0000` PWM-frequency change items whenever `tick_freqs[i]` changes
+/// from `*last_freq_hz` (matching `NCModule.dll` `FUN_1004e480`).
+///
+/// Returns `(packet, ticks_consumed, items_emitted)`, where `items_emitted <= max_items.min(60)`
+/// counts both inline frequency items and motion ticks toward the 60-item packet/FIFO budget.
+pub fn build_fifo_packet_with_per_tick_laser_and_freqs(
+    seq: u16,
+    fifo_seq: u32,
+    ticks: &[(i8, i8, u8)],
+    tick_pwms: &[u8],
+    tick_freqs: &[u16],
+    last_freq_hz: &mut u16,
+    max_items: usize,
+) -> (Packet, usize, usize) {
+    let cap = max_items.min(60);
+    let mut payload = Vec::with_capacity(1 + cap * 2);
+    payload.push(fifo_seq);
+    let mut ticks_consumed = 0usize;
+    let mut items_emitted = 0usize;
+    for (i, &(dx, dy, flags)) in ticks.iter().enumerate() {
+        let freq = tick_freqs.get(i).copied().unwrap_or(0);
+        let need_freq_item = freq > 0 && freq != *last_freq_hz;
+        let items_needed = 1 + usize::from(need_freq_item);
+        if items_emitted + items_needed > cap {
+            break;
+        }
+        if need_freq_item {
+            let (w0, w1) = encode_fifo_pwm_freq_item(freq as u32);
+            payload.push(w0);
+            payload.push(w1);
+            *last_freq_hz = freq;
+            items_emitted += 1;
+        }
+        let pwm_pct = tick_pwms.get(i).copied().unwrap_or(0).clamp(0, 100);
+        let pwm_byte = if flags <= (fifo_flags::X_NEG | fifo_flags::Y_NEG) {
+            pwm_pct as i8
+        } else {
+            0
+        };
+        payload.push(encode_fifo_tick(dy, dx, pwm_byte, flags));
+        payload.push(0);
+        items_emitted += 1;
+        ticks_consumed += 1;
+    }
+    (
+        Packet::write_request(seq, registers::REG_FIFO_DATA, payload),
+        ticks_consumed,
+        items_emitted,
+    )
 }
 
 /// Build the Port 502 setup sequence to enter continuous Motion FIFO mode (`REG_FIFO_DATA = 100`).
@@ -1039,11 +1107,25 @@ pub fn build_z_retract_packet(speed: u32, target_pulses: u32) -> Vec<u8> {
     encode_modbus_rtu(&body)
 }
 
-/// Build Port 502 pre-cut setup packets matching `sc2000 live cut.pcapng` frames 118–144 & 532.
+/// Scale a `0.0..=100.0` power percentage into the SC2000 0–10 V DA register (`1208` / `0x04B8`)
+/// range, matching `NCModule.dll` `setDA` (`0x1003d710`):
+/// - `<= 0%` → `0`
+/// - `> 0%` → `((power_pct.clamp(0.0, 100.0) * 100.0).round() as u32).clamp(50, 10_000)`
+pub fn da_power_reg(power_pct: f32) -> u32 {
+    if power_pct <= 0.0 {
+        0
+    } else {
+        ((power_pct.clamp(0.0, 100.0) * 100.0).round() as u32).clamp(50, 10_000)
+    }
+}
+
+/// Build Port 502 pre-cut setup packets matching `sc2000 live cut.pcapng` frames 118–144 & 532
+/// and `NCModule.dll` `OpenLaser` (`0x10030e20`) DA power scaling on `REG 1208` (`0x04B8`).
 pub fn build_live_cut_setup_packets(
     mut seq_gen: impl FnMut() -> u16,
     raw_pos_x: i32,
     raw_pos_y: i32,
+    power_pct: f32,
 ) -> Vec<Packet> {
     let px = raw_pos_x as u32;
     let py = raw_pos_y as u32;
@@ -1057,11 +1139,12 @@ pub fn build_live_cut_setup_packets(
         Packet::write_request(seq_gen(), registers::REG_COMMAND, vec![3]),
         Packet::write_request(seq_gen(), registers::REG_COMMAND, vec![1]),
         Packet::write_request(seq_gen(), registers::REG_ENABLE_FLAG, vec![3]),
-        Packet::write_request(seq_gen(), 1208, vec![10_000]),
+        Packet::write_request(seq_gen(), 1208, vec![da_power_reg(power_pct)]),
     ]
 }
 
-/// Build Port 502 live-cut teardown packets matching `sc2000 live cut.pcapng` frames 11709–11731.
+/// Build Port 502 live-cut teardown packets matching `sc2000 live cut.pcapng` frames 11709–11731
+/// and `NCModule.dll` `CloseLaser` (`0x10030f70`) zeroing `REG 1208` (`0x04B8`).
 pub fn build_live_cut_teardown_packets(mut seq_gen: impl FnMut() -> u16) -> Vec<Packet> {
     vec![
         Packet::write_request(seq_gen(), 1344, vec![0]),
@@ -1071,11 +1154,13 @@ pub fn build_live_cut_teardown_packets(mut seq_gen: impl FnMut() -> u16) -> Vec<
         crate::sc2000_ref::build_set_do_packet(seq_gen(), 10, false),
         crate::sc2000_ref::build_set_do_packet(seq_gen(), 9, false),
         crate::sc2000_ref::build_set_do_packet(seq_gen(), 12, false),
+        Packet::write_request(seq_gen(), 1208, vec![0]),
     ]
 }
 
 /// Build Port 502 packets to toggle the laser Shutter (`DO9`, `0x0100` in R1028),
-/// matching `sc2000 shutter and laser pulse.pcapng` frames 447–449 and 597.
+/// matching `sc2000 shutter and laser pulse.pcapng` frames 447–449 and 597,
+/// and zeroing `REG 1208` (`0x04B8`) on close.
 pub fn build_set_shutter_packets(mut seq_gen: impl FnMut() -> u16, open: bool) -> Vec<Packet> {
     if open {
         vec![
@@ -1083,25 +1168,31 @@ pub fn build_set_shutter_packets(mut seq_gen: impl FnMut() -> u16, open: bool) -
             Packet::write_request(seq_gen(), 1208, vec![10_000]),
         ]
     } else {
-        vec![crate::sc2000_ref::build_set_do_packet(seq_gen(), 9, false)]
+        vec![
+            crate::sc2000_ref::build_set_do_packet(seq_gen(), 9, false),
+            Packet::write_request(seq_gen(), 1208, vec![0]),
+        ]
     }
 }
 
 /// Build Port 502 packets to fire or stop the manual Laser (`DO10`, `0x0200` in R1028),
-/// matching `sc2000 shutter and laser pulse.pcapng` frames 485–493 (ON) and 507–513 (OFF).
+/// matching `sc2000 shutter and laser pulse.pcapng` frames 485–493 (ON) and 507–513 (OFF)
+/// and `NCModule.dll` `PointLaserOn` (`0x10031be0`) / `PointLaserOff` (`0x1002ee20`).
 pub fn build_manual_laser_packets(
     mut seq_gen: impl FnMut() -> u16,
     on: bool,
     power_pct: f32,
+    freq_hz: u32,
 ) -> Vec<Packet> {
     if on {
         let pwm = (power_pct.clamp(0.0, 100.0).round() as u32).max(1);
+        let freq_reg = pwm_period_reg(freq_hz);
         vec![
             Packet::write_request(seq_gen(), 1344, vec![1]),
-            Packet::write_request(seq_gen(), 1208, vec![10_000]),
+            Packet::write_request(seq_gen(), 1208, vec![da_power_reg(power_pct)]),
             crate::sc2000_ref::build_set_do_packet(seq_gen(), 10, true),
             Packet::write_request(seq_gen(), 1244, vec![0x60F7]),
-            Packet::write_request(seq_gen(), 1216, vec![62, pwm]),
+            Packet::write_request(seq_gen(), 1216, vec![freq_reg, pwm]),
         ]
     } else {
         vec![
@@ -1109,6 +1200,7 @@ pub fn build_manual_laser_packets(
             Packet::write_request(seq_gen(), 1244, vec![0x60F7]),
             Packet::write_request(seq_gen(), 1220, vec![0]),
             Packet::write_request(seq_gen(), 1344, vec![0]),
+            Packet::write_request(seq_gen(), 1208, vec![0]),
         ]
     }
 }
@@ -1120,6 +1212,9 @@ pub struct LiveCutContour {
     pub ticks: Vec<(i8, i8, u8)>,
     /// Optional per-tick PWM (`0..=100`) aligned 1:1 with `ticks` (used for microtabs).
     pub tick_pwms: Option<Vec<u8>>,
+    /// Optional per-tick PWM frequency in Hz aligned 1:1 with `ticks`.
+    /// When present, frequency changes emit inline `0x1000_0000` FIFO items.
+    pub tick_freqs: Option<Vec<u16>>,
     pub cut_height_um: u32,
     pub up_height_pulses: u32,
     pub power_pct: f32,
@@ -1845,6 +1940,90 @@ mod tests {
         let msg = format_unassigned_remote_bits(unassigned, unassigned, 0);
         assert!(msg.contains("Frame"));
         assert!(msg.contains("bits=[5]"));
+    }
+
+    #[test]
+    fn test_manual_laser_packets_use_configured_freq() {
+        let mut seq = 1u16;
+        let pkts = build_manual_laser_packets(
+            || {
+                let s = seq;
+                seq += 1;
+                s
+            },
+            true,
+            45.0,
+            500,
+        );
+        // Last packet writes REG 1216 (0x04C0) with [62500 / 500 = 125, 45]
+        let pwm_pkt = pkts.last().unwrap();
+        assert_eq!(pwm_pkt.addr, 1216);
+        assert_eq!(pwm_pkt.data, vec![125, 45]);
+    }
+
+    #[test]
+    fn test_fifo_inline_pwm_freq_items() {
+        let ticks = vec![(1, 0, 0), (1, 0, 0), (1, 0, 0)];
+        let pwms = vec![50, 80, 80];
+        let freqs = vec![500u16, 2000u16, 2000u16];
+        let mut last_freq = 1000u16;
+
+        let (pkt, consumed, emitted) = build_fifo_packet_with_per_tick_laser_and_freqs(
+            1,
+            10,
+            &ticks,
+            &pwms,
+            &freqs,
+            &mut last_freq,
+            60,
+        );
+        assert_eq!(consumed, 3);
+        // 2 frequency changes (1000->500, 500->2000) + 3 motion ticks = 5 items
+        assert_eq!(emitted, 5);
+        assert_eq!(last_freq, 2000);
+        // data[0] = fifo_seq (10), then 5 * 2 dwords = 11 dwords total
+        assert_eq!(pkt.data.len(), 1 + 5 * 2);
+        // First inline freq item: 500 Hz -> 62500/500 = 125 | 0x8000 = 0x807D
+        assert_eq!(pkt.data[1], 0x1000_0000);
+        assert_eq!(pkt.data[2], 0x8000 | 125);
+        // Second item: motion tick 0 (pwm=50)
+        assert_eq!(pkt.data[3], encode_fifo_tick(0, 1, 50, 0));
+        // Third item: inline freq item: 2000 Hz -> 62500/2000 = 31 | 0x8000
+        assert_eq!(pkt.data[5], 0x1000_0000);
+        assert_eq!(pkt.data[6], 0x8000 | 31);
+        // Fourth & Fifth items: motion ticks 1 and 2 (no duplicate freq item for tick 2)
+        assert_eq!(pkt.data[7], encode_fifo_tick(0, 1, 80, 0));
+        assert_eq!(pkt.data[9], encode_fifo_tick(0, 1, 80, 0));
+    }
+
+    #[test]
+    fn test_da_power_reg_scaling_and_zeroing() {
+        assert_eq!(da_power_reg(0.0), 0);
+        assert_eq!(da_power_reg(0.2), 50); // non-zero clamped up to 50
+        assert_eq!(da_power_reg(45.0), 4500);
+        assert_eq!(da_power_reg(100.0), 10_000);
+        assert_eq!(da_power_reg(150.0), 10_000);
+
+        let mut seq = 1u16;
+        let setup = build_live_cut_setup_packets(|| { seq += 1; seq }, 0, 0, 60.0);
+        let da_setup = setup.iter().find(|p| p.addr == 1208).unwrap();
+        assert_eq!(da_setup.data, vec![6000]);
+
+        let teardown = build_live_cut_teardown_packets(|| { seq += 1; seq });
+        let da_teardown = teardown.iter().find(|p| p.addr == 1208).unwrap();
+        assert_eq!(da_teardown.data, vec![0]);
+
+        let shutter_off = build_set_shutter_packets(|| { seq += 1; seq }, false);
+        let da_shutter_off = shutter_off.iter().find(|p| p.addr == 1208).unwrap();
+        assert_eq!(da_shutter_off.data, vec![0]);
+
+        let manual_on = build_manual_laser_packets(|| { seq += 1; seq }, true, 35.0, 1000);
+        let da_manual_on = manual_on.iter().find(|p| p.addr == 1208).unwrap();
+        assert_eq!(da_manual_on.data, vec![3500]);
+
+        let manual_off = build_manual_laser_packets(|| { seq += 1; seq }, false, 0.0, 0);
+        let da_manual_off = manual_off.iter().find(|p| p.addr == 1208).unwrap();
+        assert_eq!(da_manual_off.data, vec![0]);
     }
 }
 
